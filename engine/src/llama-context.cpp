@@ -95,7 +95,28 @@ llama_context::llama_context(
 
     cparams.embeddings_layer_inp.resize(hparams.n_layer + 1, false);
     embd_layer_inp.resize(hparams.n_layer + 1);
-    cparams.ctx_other = nullptr;
+    const bool paired_draft = model.arch == LLM_ARCH_DFLASH;
+    cparams.ctx_other = paired_draft ? params.ctx_other : nullptr;
+    if (paired_draft) {
+        const auto * target = cparams.ctx_other ? llama_get_model(cparams.ctx_other) : nullptr;
+        auto validate_shared = [&](const ggml_tensor * own, const ggml_tensor * other) {
+            if (!own && (!other || other->ne[0] != hparams.n_embd || other->ne[1] < model.vocab.n_tokens())) {
+                throw std::runtime_error("the draft requires the matching target model's embedding or output weights");
+            }
+        };
+        validate_shared(model.tok_embd, target ? target->tok_embd : nullptr);
+        validate_shared(model.output, target ? target->output : nullptr);
+
+        if (model.d2t && !hparams.no_alloc) {
+            std::vector<int64_t> ids(model.d2t->ne[0]);
+            ggml_backend_tensor_get(model.d2t, ids.data(), 0, ids.size() * sizeof(ids[0]));
+            std::sort(ids.begin(), ids.end());
+            if (ids.empty() || ids.front() < 0 || ids.back() >= model.vocab.n_tokens() ||
+                    std::adjacent_find(ids.begin(), ids.end()) != ids.end()) {
+                throw std::runtime_error("invalid DSpark vocabulary scatter indices");
+            }
+        }
+    }
 
     cparams.n_ctx            = params.n_ctx           == 0    ? hparams.n_ctx_train           : params.n_ctx;
     // A sequence's context past the trained one holds positions the model has not seen, and its cache memory is
@@ -331,6 +352,28 @@ llama_context::llama_context(
             throw std::runtime_error("failed to initialize CPU backend");
         }
         backends.emplace_back(backend_cpu);
+
+        if (model.arch == LLM_ARCH_DFLASH && cparams.ctx_other) {
+            const auto * target = llama_get_model(cparams.ctx_other);
+            auto check_borrowed_buffer = [&](const ggml_tensor * t, const char * role) {
+                if (!t || !t->buffer) {
+                    return;
+                }
+                ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(t->buffer);
+                const bool supported = std::any_of(backends.begin(), backends.end(),
+                        [buft](const ggml_backend_ptr & b) {
+                            return ggml_backend_supports_buft(b.get(), buft);
+                        });
+                if (!supported) {
+                    throw std::runtime_error(format(
+                            "paired draft backends cannot access target %s buffer (%s); "
+                            "select a compatible draft device or keep the weight on a shared device",
+                            role, ggml_backend_buft_name(buft)));
+                }
+            };
+            if (!model.tok_embd && target) { check_borrowed_buffer(target->tok_embd, "embedding"); }
+            if (!model.output   && target) { check_borrowed_buffer(target->output,   "output");    }
+        }
 
         if (ssd_runtime) {
             for (const auto & backend : backends) { ssd_runtime->attach_backend(backend.get(), model.split_mode()); }
@@ -2813,7 +2856,8 @@ int llama_context::decode(const llama_batch & batch_inp) {
     const auto & hparams = model.hparams;
 
     const int64_t n_vocab = vocab.n_tokens();
-    const int64_t n_embd  = hparams.n_embd_inp();
+    const int64_t n_embd  = model.arch == LLM_ARCH_DFLASH && batch_inp.embd && !batch_inp.token
+            ? hparams.n_embd_inp_enc() : hparams.n_embd_inp();
 
     // when computing embeddings, all tokens are output
     const bool output_all   = cparams.embeddings;
@@ -3151,7 +3195,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
             auto * t_embd   = cparams.embeddings ? res->get_embd() : nullptr;
             auto * t_h_nextn = cparams.embeddings_nextn ? res->get_h_nextn() : nullptr;
 
-            extract_layer_inputs(res, n_tokens_prev, ubatch.n_tokens);
+            extract_layer_inputs(res, ubatch, n_tokens_prev);
 
             if (t_embd && res->get_embd_pooled()) {
                 t_embd = res->get_embd_pooled();
@@ -3498,7 +3542,8 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
 }
 
 void llama_context::extract_layer_inputs(
-        const llm_graph_result * res, size_t token_offset, size_t n_tokens) {
+        const llm_graph_result * res, const llama_ubatch & ubatch, size_t token_offset) {
+    const size_t n_tokens = ubatch.n_tokens;
     for (uint32_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
         if (!cparams.embeddings_layer_inp[il]) {
             continue;
@@ -3510,13 +3555,39 @@ void llama_context::extract_layer_inputs(
         GGML_ASSERT(n_tokens > 0 && ggml_nbytes(tensor) % n_tokens == 0);
 
         const size_t row_bytes = ggml_nbytes(tensor) / n_tokens;
-        const size_t dst_offset = token_offset * row_bytes;
-        GGML_ASSERT(dst_offset + ggml_nbytes(tensor) <= embd_layer_inp[il].size * sizeof(float));
+        const size_t dst_cap_bytes = embd_layer_inp[il].size * sizeof(float);
 
         ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched.get(), tensor);
         GGML_ASSERT(backend != nullptr);
-        ggml_backend_tensor_get_async(
-            backend, tensor, (uint8_t *) embd_layer_inp[il].data + dst_offset, 0, ggml_nbytes(tensor));
+
+        if (ubatch.batch_idx == nullptr) {
+            const size_t dst_offset = token_offset * row_bytes;
+            GGML_ASSERT(dst_offset + ggml_nbytes(tensor) <= dst_cap_bytes);
+            ggml_backend_tensor_get_async(
+                backend, tensor, (uint8_t *) embd_layer_inp[il].data + dst_offset, 0, ggml_nbytes(tensor));
+            continue;
+        }
+
+        // Write each ubatch row directly to its original batch index, coalescing contiguous runs
+        // so single-sequence and already-ordered batches issue one async transfer while reordered
+        // multi-sequence ubatches preserve row order for all tokens (including rows without logits).
+        size_t src_row = 0;
+        while (src_row < n_tokens) {
+            const int32_t dst_start = ubatch.batch_idx[src_row];
+            GGML_ASSERT(dst_start >= 0);
+            size_t run = 1;
+            while (src_row + run < n_tokens &&
+                   ubatch.batch_idx[src_row + run] == dst_start + (int32_t) run) {
+                ++run;
+            }
+            const size_t dst_offset = (size_t) dst_start * row_bytes;
+            const size_t src_offset = src_row * row_bytes;
+            const size_t copy_bytes = run * row_bytes;
+            GGML_ASSERT(dst_offset + copy_bytes <= dst_cap_bytes);
+            ggml_backend_tensor_get_async(
+                backend, tensor, (uint8_t *) embd_layer_inp[il].data + dst_offset, src_offset, copy_bytes);
+            src_row += run;
+        }
     }
 }
 
@@ -3544,14 +3615,6 @@ void llama_context::output_reorder() {
             const uint64_t n_embd_h = model.hparams.n_embd_h();
             for (uint64_t k = 0; k < n_embd_h; ++k) {
                 std::swap(embd_nextn.data[i0*n_embd_h + k], embd_nextn.data[i1*n_embd_h + k]);
-            }
-        }
-
-        for (auto & layer_inp : embd_layer_inp) {
-            if (layer_inp.size > 0) {
-                for (uint64_t k = 0; k < n_embd; ++k) {
-                    std::swap(layer_inp.data[i0*n_embd + k], layer_inp.data[i1*n_embd + k]);
-                }
             }
         }
 
@@ -3598,6 +3661,11 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
     if (model.arch == LLM_ARCH_DEEPSEEK41) {
         // same bound upstream uses for DeepSeek-V4.1
         return std::max<uint32_t>(n_tokens * 40, 32u * model.n_tensors());
+    }
+    if (model.arch == LLM_ARCH_DFLASH) {
+        // DFlash2 convolutions/selector and DSpark unrolled Markov steps add shape/loop nodes per block position.
+        const uint32_t scale = std::max<uint32_t>(1u, model.hparams.dflash_block_size / 8u);
+        return std::max<uint32_t>(4096u, 16u * model.n_tensors() * scale);
     }
     uint32_t res = std::max<uint32_t>(1024u, 8u*model.n_tensors());
     for (const auto & lora : model.loras) {
