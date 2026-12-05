@@ -199,13 +199,13 @@ struct server_prompt {
 };
 
 // For a state that cannot be rolled back: how many tokens of `tokens_new` a prompt lets a slot skip, restoring its
-// whole state (when that is a prefix of tokens_new) or else its last checkpoint inside the common prefix, always
-// leaving a token of tokens_new to process for the logits; -1 if neither fits. *checkpoint is the checkpoint to
+// whole state (when that is a prefix of tokens_new) or else its last checkpoint inside the common prefix,
+// leaving a token of tokens_new for logits unless this is a prewarm; -1 if neither fits. *checkpoint is the checkpoint to
 // restore, nullptr for the whole state.
 int64_t server_prompt_reuse_full(
         const server_prompt              & prompt,
         const server_tokens              & tokens_new,
-        const server_prompt_checkpoint ** checkpoint);
+        const server_prompt_checkpoint ** checkpoint, bool prewarm = false);
 
 // The places of a prompt where the server keeps a state for later prompts (oaicompat_chat_params_parse): the end of
 // the shared prefix (the leading system messages and the tools, which every conversation with the app's setup starts
@@ -426,7 +426,10 @@ struct server_prompt_cache {
             int64_t                      n_reuse_slot,
             llama_context              * ctx,
             int32_t                      id_slot,
-            common_context_seq_rm_type   seq_rm_type);
+            common_context_seq_rm_type   seq_rm_type, bool prewarm = false);
+
+    // Tokens of a validated published entry, or empty if absent for this model.
+    server_tokens published_tokens(const std::string & digest);
 
     void update();
 
@@ -477,7 +480,7 @@ private:
                                                     int64_t n_reuse_slot, common_context_seq_rm_type seq_rm_type,
                                                     llama_context * ctx,
                                                     const server_prompt_checkpoint ** checkpoint, int64_t * n_tokens,
-                                                    const std::vector<const server_prompt *> & refused = {});
+                                                    const std::vector<const server_prompt *> & refused = {}, bool prewarm = false);
     enum class take_result { restored, stale_index, resource_refused, resource_refused_dirty, restore_failed };
     // stale_index and resource_refused leave the sequence untouched. resource_refused_dirty keeps the cached
     // entry for retry while signaling that the slot may have been partially overwritten and must be cleared.

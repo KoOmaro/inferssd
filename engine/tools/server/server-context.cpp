@@ -373,19 +373,20 @@ struct server_slot {
 
     // how many tokens of `tokens` the slot's own state lets it skip (a state that cannot be rolled back is reused up
     // to its end or one of its checkpoints)
-    int64_t prompt_reuse(const server_tokens & tokens) const {
+    int64_t prompt_reuse(const server_tokens & tokens, bool prewarm = false) const {
         int64_t n_reuse = 0;
         if (cache_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_FULL) {
             n_reuse = prompt.tokens.get_common_prefix(tokens);
         } else {
             const server_prompt_checkpoint * checkpoint = nullptr;
-            n_reuse = std::max<int64_t>(0, server_prompt_reuse_full(prompt, tokens, &checkpoint));
+            n_reuse = std::max<int64_t>(0, server_prompt_reuse_full(prompt, tokens, &checkpoint,
+                    prewarm && prompt.tokens.size() == tokens.size()));
         }
         return prompt.rows_in_place() ? n_reuse : std::min(n_reuse, prompt.n_in_place);
     }
 
-    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens) {
-        bool res = prompt_cache.load(prompt, tokens, prompt_reuse(tokens), ctx, id, cache_seq_rm_type);
+    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, bool prewarm) {
+        bool res = prompt_cache.load(prompt, tokens, prompt_reuse(tokens, prewarm), ctx, id, cache_seq_rm_type, prewarm);
         if (!res) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
         }
@@ -409,6 +410,15 @@ struct server_slot {
     std::vector<common_adapter_lora_info> lora;
     int32_t alora_invocation_start = -1;
     int32_t prompt_alora_invocation_start = -1;
+
+    int32_t limit_alora_reuse(int32_t count, int32_t next_invocation) const {
+        if (next_invocation < 0) {
+            return count;
+        }
+        const int32_t first = prompt_alora_invocation_start < 0 ? next_invocation :
+                std::min(next_invocation, prompt_alora_invocation_start);
+        return std::min(count, std::max(0, first - 1));
+    }
 
     bool prompt_lora_can_reuse(const server_task_lora & next) const {
         if (next.invocation_start >= 0 && (prompt_alora_invocation_start >= 0 ||
@@ -1834,13 +1844,14 @@ private:
                 tokens.get_common_prefix(task.tokens) < tokens.size();
             const bool adapter_change = cache_task && task_lora.key && !matching_adapter;
 
-            if (update_cache || look || adapter_change) {
+            if (update_cache || look || adapter_change || (cache_task && task.prewarm)) {
                 SRV_WRN("%s", "updating prompt cache\n");
 
                 const int64_t t_start = ggml_time_us();
 
                 // don't save the slot's state if its context is empty
-                if ((update_cache || adapter_change) && tokens.size() > 0) {
+                const bool displacing = task.prewarm && tokens.get_common_prefix(task.tokens) < tokens.size();
+                if ((update_cache || adapter_change || displacing) && !tokens.empty()) {
                     ret->prompt_save(*prompt_cache);
                 }
 
@@ -1849,7 +1860,7 @@ private:
                     ret->prompt.checkpoints.clear();
                     ret->prompt.adapter_key = task_lora.key;
                 }
-                if (task_lora.key && !ret->prompt_load(*prompt_cache, task.tokens)) {
+                if (task_lora.key && !ret->prompt_load(*prompt_cache, task.tokens, task.prewarm)) {
                     ret->prompt_clear(false);
                 }
 
@@ -2834,6 +2845,14 @@ private:
         return true;
     }
 
+    void finish_prewarm(const server_task & task, int cached, int evaluated) {
+        auto result = std::make_unique<server_task_result_prewarm>();
+        result->id = task.id;
+        result->cached = cached;
+        result->evaluated = evaluated;
+        queue_results.send(std::move(result));
+    }
+
     void process_single_task(server_task && task) {
         switch (task.type) {
             case SERVER_TASK_TYPE_COMPLETION:
@@ -2848,6 +2867,44 @@ private:
                     if (task.cli) {
                         if (!tokenize_cli_input(task)) {
                             break;
+                        }
+                    }
+
+                    if (task.prewarm) {
+                        if (!llama_get_causal_attn(ctx)) {
+                            send_error(task, "Prewarm requires causal attention", ERROR_TYPE_INVALID_REQUEST);
+                            break;
+                        }
+                        if (std::any_of(slots.begin(), slots.end(), [](const server_slot & s) { return s.is_processing(); })) {
+                            send_error(task, "Server busy", ERROR_TYPE_UNAVAILABLE);
+                            break;
+                        }
+                        if (prompt_cache && !task.published_prefix.empty()) {
+                            auto published = prompt_cache->published_tokens(task.published_prefix);
+                            // A more specific published target can extend the sample. Otherwise let the
+                            // regular restore logic rank the local recipe against every usable checkpoint.
+                            if (published.size() > task.tokens.size() &&
+                                    published.get_common_prefix(task.tokens) == task.tokens.size()) {
+                                task.tokens = std::move(published);
+                                task.points = {};
+                            }
+                        }
+                        if (task.tokens.empty()) {
+                            send_error(task, "No compatible prefix", ERROR_TYPE_INVALID_REQUEST);
+                            break;
+                        }
+                        if (task.tokens.size() >= (size_t) slots.front().n_ctx) {
+                            send_error(task, "Prefix exceeds the slot context", ERROR_TYPE_INVALID_REQUEST);
+                            break;
+                        }
+                    } else {
+                        // The task queue runs between decoded batches. The partial KV in a released
+                        // slot is valid and can already serve the incoming request.
+                        for (auto & s : slots) {
+                            if (s.is_processing() && s.task->prewarm) {
+                                send_error(s, "Prewarm interrupted by inference", ERROR_TYPE_UNAVAILABLE);
+                                s.release();
+                            }
                         }
                     }
 
@@ -2880,6 +2937,15 @@ private:
                         // if requested slot is unavailable, we defer this task for processing later
                         SRV_DBG("requested slot is unavailable, defer task, id_task = %d\n", id_task);
                         queue_tasks.defer(std::move(task));
+                        break;
+                    }
+
+                    if (task.prewarm && slot->prompt_lora_can_reuse(task_lora) &&
+                            slot->prompt.tokens.size() == task.tokens.size() &&
+                            slot->limit_alora_reuse(slot->prompt_reuse(task.tokens, true),
+                                    task_lora.invocation_start) == task.n_tokens()) {
+                        keep_shared_prefix(*slot, task.n_tokens(), true);
+                        finish_prewarm(task, task.n_tokens(), 0);
                         break;
                     }
 
@@ -3416,13 +3482,7 @@ private:
                                 }
 
                                 // An aLoRA can only reuse tokens before both the old and new invocations.
-                                if (slot.alora_invocation_start >= 0) {
-                                    int32_t invocation_start = slot.alora_invocation_start;
-                                    if (slot.prompt_alora_invocation_start >= 0) {
-                                        invocation_start = std::min(invocation_start, slot.prompt_alora_invocation_start);
-                                    }
-                                    n_past = std::min(n_past, std::max(0, invocation_start - 1));
-                                }
+                                n_past = slot.limit_alora_reuse(n_past, slot.alora_invocation_start);
 
                                 const auto n_cache_reuse = slot.task->params.n_cache_reuse;
 
@@ -4128,6 +4188,14 @@ private:
                         slot.release();
                         slot.i_batch = -1;
                         continue; // continue loop of slots
+                    }
+
+                    if (slot.task->prewarm) {
+                        keep_shared_prefix(slot, slot.prompt.n_tokens(), true);
+                        finish_prewarm(*slot.task, slot.n_prompt_tokens_cache, slot.n_prompt_tokens_processed);
+                        slot.release();
+                        slot.i_batch = -1;
+                        continue;
                     }
 
                     GGML_ASSERT(slot.task->need_sampling());
@@ -5349,6 +5417,72 @@ void server_routes::init_routes() {
         json prompt = body_parsed.at("prompt");
         llama_tokens tokens = tokenize_chat_prompt(ctx_server.vocab, body_parsed);
         res->ok({{"input_tokens", static_cast<int>(tokens.size())}});
+        return res;
+    };
+
+    this->post_prewarm = [this](const server_http_req & req) {
+        auto res = create_response();
+        const json body = json::parse(req.body);
+        server_task task(SERVER_TASK_TYPE_COMPLETION);
+        task.prewarm = true;
+        task.id = res->rd.get_new_id();
+        const auto digest = json_value(body, "sha256", std::string());
+        if (!digest.empty()) {
+            if (digest.size() != 64 || digest.find_first_not_of("0123456789abcdef") != std::string::npos) {
+                throw std::invalid_argument("Invalid prefix digest");
+            }
+            task.published_prefix = digest;
+        }
+        if (body.contains("responses")) {
+            // Recipes contain only text messages and tool declarations. Restrict the shape
+            // before the ordinary chat parser attempts to load any media.
+            const auto & recipe = body.at("responses");
+            if (!recipe.is_object() || !recipe.contains("input") || !recipe.at("input").is_array()) {
+                throw std::invalid_argument("Expected a text Responses recipe");
+            }
+            for (const auto & message : recipe.at("input")) {
+                if (!message.is_object() || !message.contains("content") ||
+                        !message.contains("role") || !message.at("role").is_string()) {
+                    throw std::invalid_argument("Expected text messages in the prefix recipe");
+                }
+                const auto & content = message.at("content");
+                if (content.is_string()) {
+                    continue;
+                }
+                if (!content.is_array() || !std::all_of(content.begin(), content.end(), [](const json & part) {
+                            return part.is_object() && json_value(part, "type", std::string()) == "input_text" &&
+                                    part.contains("text") && part.at("text").is_string();
+                        })) {
+                    throw std::invalid_argument("Expected string content or input_text parts in the prefix recipe");
+                }
+            }
+            json request = {{"input", recipe.at("input")}};
+            for (const char * field : {"tools", "instructions", "reasoning"}) {
+                if (recipe.contains(field)) {
+                    request[field] = recipe.at(field);
+                }
+            }
+            auto chat = server_chat_convert_responses_to_chatcmpl(request,
+                    json_value(body, "user_agent", std::string()));
+            std::vector<raw_buffer> files;
+            auto rendered = oaicompat_chat_params_parse(chat, meta->chat_params, files);
+            if (!files.empty()) {
+                throw std::invalid_argument("Prewarm requires a text prefix");
+            }
+            auto tokens = tokenize_chat_prompt(ctx_server.vocab, rendered);
+            task.points = server_prompt_points_of(ctx_server.vocab, rendered, tokens);
+            tokens.resize(std::max(task.points.n_shared, task.points.n_context));
+            task.tokens = server_tokens(std::move(tokens), false);
+        }
+        res->rd.post_task(std::move(task));
+        auto result = res->rd.next(req.should_stop);
+        if (result) {
+            if (result->is_error()) {
+                res->error(result->to_json());
+            } else {
+                res->ok(result->to_json());
+            }
+        }
         return res;
     };
 

@@ -260,6 +260,89 @@ static completion first_token(const common_params & params, std::optional<float>
     return first_token(restarted.server, scale);
 }
 
+static void require_prewarm(server_context & server, const llama_tokens & tokens, int cached,
+        std::optional<float> adapter_scale = {}) {
+    auto reader = server.get_response_reader();
+    server_task task(SERVER_TASK_TYPE_COMPLETION);
+    task.id = reader.get_new_id();
+    task.prewarm = true;
+    task.tokens = server_tokens(tokens, false);
+    if (adapter_scale) {
+        task.params.lora[0] = *adapter_scale;
+    }
+    reader.post_task(std::move(task));
+    const auto result = receive(reader);
+    const auto * receipt = dynamic_cast<const server_task_result_prewarm *>(result.get());
+    require(receipt && receipt->cached == cached && receipt->evaluated == (int) tokens.size() - cached,
+            "incorrect prewarm token counts");
+}
+
+static void test_prewarm(common_params params, const fs::path & cache, bool start_from_completion) {
+    require(fs::create_directory(cache), "could not create prewarm cache");
+    params.cache_disk = cache.string();
+    const llama_tokens prefix(prefix_tokens, base_token);
+    {
+        server_run run(params);
+        if (start_from_completion) {
+            require_completion(first_token(run.server, prefix, {}, -1, 0, 0), 0, base_token, "cold completion failed");
+            require(!has_prompt_file(cache), "the completed prefix must initially be live only");
+        } else {
+            require_prewarm(run.server, prefix, 0);
+        }
+        require_prewarm(run.server, prefix, prefix_tokens);
+        require(has_prompt_file(cache), "prewarm must persist before slot eviction");
+    }
+    require_completion(first_token(params), prefix_tokens, base_token, "first chat must reuse prewarm after restart");
+}
+
+static void test_recipe_prewarm(common_params params) {
+    params.chat_template = "chatml";
+    params.cache_disk.clear();
+    server_run run(params);
+    server_routes routes(params, run.server);
+    routes.update_meta(run.server);
+    const std::function<bool()> keep_reading = [] { return false; };
+    const auto prewarm = [&](const json & messages) {
+        const json body = {{"responses", {{"input", messages}}}};
+        const auto response = routes.post_prewarm({{}, {}, "/prewarm", {}, body.dump(), {}, keep_reading});
+        require(response->status == 200, "text recipe failed to prewarm");
+        return json::parse(response->data);
+    };
+    json messages = {{{"role", "developer"}, {"content", "Shared instructions"}},
+                     {{"role", "user"}, {"content", "Hello"}}};
+    const int count = prewarm(messages).at("evaluated_tokens");
+    require(count > 0, "expected a nonempty rendered prefix");
+    for (auto & message : messages) {
+        message["content"] = json::array({{{"type", "input_text"}, {"text", message.at("content")}}});
+    }
+    const json repeated = prewarm(messages);
+    require(repeated.at("cached_tokens") == count && repeated.at("evaluated_tokens") == 0,
+            "string and input_text recipes must select identical tokens");
+    messages.back()["content"].push_back({{"type", "input_image"}, {"image_url", "invalid"}});
+    try {
+        prewarm(messages);
+    } catch (const std::invalid_argument &) {
+        return;
+    }
+    throw std::runtime_error("a mixed text and image recipe must be rejected");
+}
+
+static void test_invoked_prewarm(common_params params, const fs::path & work) {
+    const auto alora = work / "prewarm-alora.gguf";
+    constexpr llama_token invocation = 3 + 'z';
+    write_adapter(alora, 4.0f, invocation);
+    params.lora_adapters.push_back({alora.string(), 0.0f, "", "", nullptr});
+    params.cache_disk.clear();
+    llama_tokens prefix(prefix_tokens, base_token);
+    prefix[12] = invocation;
+    server_run run(params);
+    require_completion(first_token(run.server, prefix, {}, -1, 0, 0), 0, base_token, "base completion failed");
+    require_prewarm(run.server, prefix, 11, 1.0f);
+    prefix.push_back(base_token);
+    require_completion(first_token(run.server, prefix, 1.0f, -1), 11, adapted_token,
+            "aLoRA completion must observe the active adapter after prewarm");
+}
+
 static void save_completed_prefix(const common_params & params, std::optional<float> scale = {}) {
     const fs::path cache = params.cache_disk;
     require(fs::create_directory(cache), "could not create prompt-cache directory");
@@ -286,9 +369,9 @@ static void test_cold_state_format(common_params params) {
                              "prefix-cache 1|" + server_model_files_identity({ params.model.path }) + "|" + desc);
         const int64_t expected = key_type == GGML_TYPE_F16 ? prefix_tokens : 0;
         require(!index.states.empty(), "the saved native state must be present for both cache types");
-        for (int pass = 0; pass < 2; ++pass) {
+        for (bool prewarm : {false, true}) {
             require(server_prompt_cache_testing::best_compatible(
-                        index, tokens, COMMON_CONTEXT_SEQ_RM_TYPE_PART, ctx) == expected,
+                        index, tokens, COMMON_CONTEXT_SEQ_RM_TYPE_PART, ctx, nullptr, prewarm) == expected,
                     "cold selection must exclude incompatible serialized K types");
             require(llama_memory_seq_pos_max(llama_get_memory(ctx), 0) < 0,
                     "format checks must leave the cold slot empty");
@@ -610,12 +693,14 @@ static void test_full_shared_cache_retry(common_params params, const fs::path & 
     server_prompt slot;
     slot.tokens = server_tokens(llama_tokens(hot, adapted_token), false);
     const auto hot_tokens = slot.tokens.clone();
-    require(cache.load(slot, query, 0, ctx, 0, COMMON_CONTEXT_SEQ_RM_TYPE_PART), "cache selection failed");
-    require(slot.tokens.get_tokens() == hot_tokens.get_tokens() && state(0) == hot_state,
-            "capacity refusal discarded the hot slot or its native KV state");
-    require(state(2) == sibling_state, "capacity refusal changed the shared prefix of another sequence");
-    require(cache.states.size() == 1 && read_file() == file_bytes,
-            "capacity refusal discarded the writable file or its index entry");
+    for (bool prewarm : {false, true}) {
+        require(cache.load(slot, query, 0, ctx, 0, COMMON_CONTEXT_SEQ_RM_TYPE_PART, prewarm), "cache selection failed");
+        require(slot.tokens.get_tokens() == hot_tokens.get_tokens() && state(0) == hot_state,
+                "capacity refusal discarded the hot slot or its native KV state");
+        require(state(2) == sibling_state, "capacity refusal changed the shared prefix of another sequence");
+        require(cache.states.size() == 1 && read_file() == file_bytes,
+                "capacity refusal discarded the writable file or its index entry");
+    }
 
     // Give the hot sequence one row and continue it. The sibling still owns its eight shared rows.
     const int blocker = capacity - hot;
@@ -943,6 +1028,10 @@ static void test_restart(const fs::path & work) {
     params.warmup = false;
     params.fit_params = false;
 
+    test_prewarm(params, work / "prewarm-live-only", true);
+    test_invoked_prewarm(params, work);
+    test_recipe_prewarm(params);
+    test_prewarm(params, work / "prewarm", false);
     test_vision_slot_disk_cache(params, work / "vision-cache");
     test_full_shared_cache_retry(params, work);
     test_damaged_checkpoint_fallback(params, work);
