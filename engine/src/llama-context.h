@@ -216,6 +216,7 @@ struct llama_context {
     void set_n_threads(int32_t n_threads, int32_t n_threads_batch);
 
     void set_abort_callback(bool (*abort_callback)(void * data), void * abort_callback_data);
+    void set_eval_callback(ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data);
 
     void set_embeddings (bool value);
     void set_embeddings_nextn(bool value, bool masked);
@@ -255,6 +256,7 @@ struct llama_context {
 
     uint64_t state_resource_refusals() const { return n_state_resource_refusals; }
     void     set_state_resource_refusals(uint64_t count) { n_state_resource_refusals = count; }
+    uint32_t active_ubatch_tokens() const { return cur_ubatch_tokens; }
     size_t state_get_size();
     size_t state_get_data(      uint8_t * dst, size_t size);
     size_t state_set_data(const uint8_t * src, size_t size);
@@ -511,6 +513,7 @@ private:
     bool prefill_phase_active = false;
     bool drop_expert_mmap_pages_pending = false;
     uint64_t n_state_resource_refusals = 0;
+    uint32_t cur_ubatch_tokens = 0;
     bool cpu_sink_cache_batch_decode = false;
     uint32_t cpu_sink_decode_rows = 1; // rows of the largest decode step the decode graph's reserve holds
     uint32_t cpu_sink_warm_reserve_ubatch = 0; // temporary token floor for warm prefill baseline step-down (does not inflate n_outputs)

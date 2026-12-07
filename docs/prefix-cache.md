@@ -205,3 +205,28 @@ rules. Interactive inference can interrupt it between batches. A busy or
 interrupted warmup returns HTTP 503. A missing compatible target returns HTTP
 400. Clients may also cancel the HTTP request. A successful warmup describes
 the sample; the actual first request determines how many tokens it can reuse.
+
+## Pinned published prefixes and prefill time cap
+
+A caller can send `X-WiCi-Prefill-Prefix` with the 64-character lowercase SHA-256 of a read-only
+`.prompt` file in `--prefix-cache`. On an ordinary text chat (no media, no active LoRA, `n = 1`),
+`oaicompat_chat_params_parse` records the structural splice boundaries already derived by the request
+converters (`system_context`, `user_context` or `system_only`) and, when user MCP tools were separated
+into text (`inferssd_context_tools`), the matching shown-only reply parser and grammar.
+
+When the named `.prompt` file is available and restorable within the slot's context, the server pins
+the leading app-owned prefix to a validated checkpoint of that published state while keeping the
+request's own user context (custom skills, personal MCP tools, project reminders), runtime environment
+(working directory, date, time zone), identifier stand-in mappings, and full dialogue history. Client
+prompt updates therefore keep reusing the pinned published cache until a newer `.prompt` is published.
+
+If a pinned first turn still has optional user-owned context whose uncached prefill is projected at
+40 seconds or more—measured live inside the regular full-width `n_ubatch` graph at sparse layer
+checkpoints (skipping warm-up layers, with zero extra batch splitting or re-prefill when under the
+cap)—the server aborts the slow batch early and retries with those optional user-owned additions
+trimmed, along with their separated reply-parser tool entries, while retaining the published prefix,
+runtime environment, and dialogue. It only aborts when the trimmed tail is strictly shorter than the
+remaining uncached work, and falls back to between-batch timing on concurrent multi-slot batches.
+Follow-ups in a trimmed conversation stay trimmed (up to 128 hashed conversation identifiers per model
+load) so they continue hitting the matching live slot and cached opening. If the published file is
+missing, incompatible, refused, or does not fit the context, the original request runs unchanged.

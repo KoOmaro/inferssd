@@ -3633,6 +3633,14 @@ void llama_context::set_abort_callback(bool (*abort_callback)(void * data), void
     }
 }
 
+void llama_context::set_eval_callback(ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data) {
+    cparams.cb_eval           = cb_eval;
+    cparams.cb_eval_user_data = cb_eval_user_data;
+    if (sched) {
+        ggml_backend_sched_set_eval_callback(sched.get(), cb_eval, cb_eval_user_data);
+    }
+}
+
 void llama_context::set_embeddings(bool value) {
     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
 
@@ -4049,7 +4057,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // a decode ubatch of several rows runs on the decode pool, the threads the sink's decode is sized for
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1 && !cpu_sink_decode_active, mctx);
     if (status != GGML_STATUS_SUCCESS) {
-        LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
+        if (status == GGML_STATUS_ABORTED) {
+            LLAMA_LOG_DEBUG("%s: graph compute aborted\n", __func__);
+        } else {
+            LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
+        }
         ret = status;
         discard_failed_graph();
         return nullptr;
@@ -4656,6 +4668,11 @@ int llama_context::decode(const llama_batch & batch_inp) {
 
             ggml_status status = GGML_STATUS_FAILED;
             const llm_graph_result * res = nullptr;
+            struct scoped_active_ubatch {
+                uint32_t & target;
+                scoped_active_ubatch(uint32_t & t, uint32_t n) : target(t) { target = n; }
+                ~scoped_active_ubatch() { target = 0; }
+            } active_ubatch_guard(cur_ubatch_tokens, ubatch.n_tokens);
             try {
                 res = process_ubatch(ubatch, mtp_draft ? LLM_GRAPH_TYPE_DECODER_MTP : LLM_GRAPH_TYPE_DECODER, mctx.get(), status);
             } catch (const std::exception & error) {
@@ -6240,7 +6257,11 @@ ggml_status llama_context::graph_compute(
         }
     }
     if (status != GGML_STATUS_SUCCESS) {
-        LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
+        if (status == GGML_STATUS_ABORTED) {
+            LLAMA_LOG_DEBUG("%s: ggml_backend_sched_graph_compute_async aborted\n", __func__);
+        } else {
+            LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
+        }
     }
 
     // fprintf(stderr, "splits: %d\n", ggml_backend_sched_get_n_splits(sched));
@@ -7356,6 +7377,10 @@ bool llama_ssd_prefill_phase(llama_context * ctx, bool active,
     return false;
 }
 
+uint32_t llama_ssd_active_ubatch_tokens(const llama_context * ctx) {
+    return ctx ? ctx->active_ubatch_tokens() : 0;
+}
+
 bool llama_ssd_preload(llama_context * ctx) {
     try { return ctx && ctx->ssd_preload(); }
     catch (const std::exception & failure) { LLAMA_LOG_ERROR("SSD expert preload failed: %s\n", failure.what()); }
@@ -7468,6 +7493,12 @@ int32_t llama_n_threads_batch(llama_context * ctx) {
 
 void llama_set_abort_callback(llama_context * ctx, bool (*abort_callback)(void * data), void * abort_callback_data) {
     ctx->set_abort_callback(abort_callback, abort_callback_data);
+}
+
+void llama_set_eval_callback(llama_context * ctx, ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data) {
+    if (ctx) {
+        ctx->set_eval_callback(cb_eval, cb_eval_user_data);
+    }
 }
 
 void llama_set_embeddings(llama_context * ctx, bool embeddings) {
@@ -8137,7 +8168,7 @@ int32_t llama_decode(
         LLAMA_LOG_ERROR("%s: unknown graph/runtime error\n", __func__);
         ctx->discard_failed_graph();
     }
-    if (ret != 0 && ret != 1) {
+    if (ret != 0 && ret != 1 && ret != 2) {
         LLAMA_LOG_ERROR("%s: failed to decode, ret = %d\n", __func__, ret);
     }
 

@@ -14,6 +14,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <new>
 #include <stdexcept>
 #include <thread>
 #include <unordered_map>
@@ -5405,21 +5406,45 @@ const slot_info_vec_t *   sinfos_in) {
         slot_info sinfo;
 
         bool res = true;
+        bool capacity_error = false;
+        std::string err_msg;
         res = res && state_read_meta(io, strm, cell_count, sinfo, seq_id, sinfos_in ? &(*sinfos_in)[s] : nullptr);
 
         try {
             res = res && state_read_data(io, strm, cell_count, sinfo);
+        } catch (const llama_state_capacity_error & err) {
+            capacity_error = true;
+            err_msg = err.what();
+            res = false;
+        } catch (const std::bad_alloc & err) {
+            capacity_error = true;
+            err_msg = err.what();
+            res = false;
+        } catch (const std::exception & err) {
+            err_msg = err.what();
+            capacity_error =
+                std::strstr(err_msg.c_str(), "ErrorOutOfDeviceMemory") != nullptr ||
+                std::strstr(err_msg.c_str(), "ErrorOutOfHostMemory") != nullptr ||
+                std::strstr(err_msg.c_str(), "OutOfMemory") != nullptr ||
+                std::strstr(err_msg.c_str(), "out of memory") != nullptr;
+            res = false;
         } catch (...) {
             res = false;
         }
 
         if (!res) {
+            if (!err_msg.empty()) {
+                LLAMA_LOG_ERROR("%s: failed to restore kv cache: %s\n", __func__, err_msg.c_str());
+            }
             if (seq_id == -1) {
                 clear(true);
             } else {
                 seq_rm(seq_id, -1, -1);
             }
-            throw std::runtime_error("failed to restore kv cache");
+            if (capacity_error) {
+                throw llama_state_capacity_error(err_msg.empty() ? "failed to restore kv cache: out of memory" : err_msg);
+            }
+            throw std::runtime_error(err_msg.empty() ? "failed to restore kv cache" : "failed to restore kv cache: " + err_msg);
         }
 
         if (sinfos_out) {
@@ -5773,18 +5798,46 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
                (saved_type == GGML_TYPE_Q8_0 && live_type == GGML_TYPE_F16);
     };
 
+    // Cap each backend upload at 4 MiB so non-host-visible backends (e.g. Vulkan sync_staging)
+    // do not request huge transient staging buffers under tight VRAM while keeping transfers bulk.
+    constexpr size_t max_upload_bytes = 4 * 1024 * 1024;
+    auto set_chunked = [&](ggml_tensor * dst, const void * data, size_t dst_offset, size_t count, size_t elem_size) {
+        const auto * bytes = static_cast<const char *>(data);
+        const size_t max_elems = elem_size > 0 ? std::max<size_t>(1, max_upload_bytes / elem_size) : count;
+        size_t done = 0;
+        while (done < count) {
+            const size_t chunk = std::min(count - done, max_elems);
+            const size_t chunk_bytes = chunk * elem_size;
+            ggml_backend_tensor_set(dst, bytes + done * elem_size, dst_offset + done * elem_size, chunk_bytes);
+            done += chunk;
+        }
+    };
+
+    auto set_rows = [&](ggml_tensor * dst, const void * data, size_t dst_row) {
+        const auto * bytes = static_cast<const char *>(data);
+        if (sinfo.is_contiguous()) {
+            set_chunked(dst, bytes, size_t(sinfo.head()) * dst_row, size_t(cell_count), dst_row);
+            return;
+        }
+        // Coalesce contiguous runs (such as ring-buffer wraparound) to avoid per-cell backend syncs.
+        const auto & idxs = sinfo.idxs[0];
+        uint32_t i = 0;
+        while (i < cell_count) {
+            const uint32_t start = idxs[i];
+            uint32_t run = 1;
+            while (i + run < cell_count && idxs[i + run] == start + run) {
+                ++run;
+            }
+            set_chunked(dst, bytes + size_t(i) * dst_row, size_t(start) * dst_row, size_t(run), dst_row);
+            i += run;
+        }
+    };
+
     auto write_rows_converted = [&](ggml_tensor * dst, const void * src, ggml_type saved_type,
                                     uint32_t n_embd, int64_t nrot) {
         const size_t dst_row = ggml_row_size(dst->type, n_embd);
         if (saved_type == dst->type) {
-            if (sinfo.is_contiguous()) {
-                ggml_backend_tensor_set(dst, src, sinfo.head() * dst_row, size_t(cell_count) * dst_row);
-            } else {
-                for (uint32_t i = 0; i < cell_count; ++i) {
-                    const size_t dst_offset = sinfo.idxs[0][i] * dst_row;
-                    ggml_backend_tensor_set(dst, static_cast<const char *>(src) + size_t(i) * dst_row, dst_offset, dst_row);
-                }
-            }
+            set_rows(dst, src, dst_row);
             return;
         }
         std::vector<uint8_t> converted(size_t(cell_count) * dst_row);
@@ -5796,14 +5849,7 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
             convert_hadamard_q8_to_f16(src, reinterpret_cast<ggml_fp16_t *>(converted.data()),
                     cell_count, n_embd, nrot);
         }
-        if (sinfo.is_contiguous()) {
-            ggml_backend_tensor_set(dst, converted.data(), sinfo.head() * dst_row, converted.size());
-        } else {
-            for (uint32_t i = 0; i < cell_count; ++i) {
-                const size_t dst_offset = sinfo.idxs[0][i] * dst_row;
-                ggml_backend_tensor_set(dst, converted.data() + size_t(i) * dst_row, dst_offset, dst_row);
-            }
-        }
+        set_rows(dst, converted.data(), dst_row);
     };
 
     // For each layer, read the keys for each cell, one row is one cell, read as one contiguous block
@@ -5962,16 +6008,25 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
                     // Fast path: contiguous cells
                     const uint32_t h = sinfo.head();
                     for (uint32_t j = 0; j < n_embd_v_gqa; ++j) {
-                        const size_t dst_offset = (h + j * cells.size()) * v_size_el;
-                        ggml_backend_tensor_set(v, io.read(cell_count * v_size_el), dst_offset, cell_count * v_size_el);
+                        const size_t dst_offset = (h + size_t(j) * cells.size()) * v_size_el;
+                        set_chunked(v, io.read(size_t(cell_count) * v_size_el), dst_offset, size_t(cell_count), v_size_el);
                     }
                 } else {
-                    // Slow path: scatter to non-contiguous positions
+                    // Coalesce contiguous runs (such as ring-buffer wraparound) to avoid per-cell backend syncs.
+                    const auto & idxs = sinfo.idxs[0];
                     for (uint32_t j = 0; j < n_embd_v_gqa; ++j) {
-                        const void * src = io.read(cell_count * v_size_el);
-                        for (uint32_t i = 0; i < cell_count; ++i) {
-                            const size_t dst_offset = (sinfo.idxs[0][i] + j * cells.size()) * v_size_el;
-                            ggml_backend_tensor_set(v, (const char*)src + i * v_size_el, dst_offset, v_size_el);
+                        const uint8_t * src = io.read(size_t(cell_count) * v_size_el);
+                        const size_t row_base = size_t(j) * cells.size();
+                        uint32_t i = 0;
+                        while (i < cell_count) {
+                            const uint32_t start = idxs[i];
+                            uint32_t run = 1;
+                            while (i + run < cell_count && idxs[i + run] == start + run) {
+                                ++run;
+                            }
+                            const size_t dst_offset = (row_base + start) * v_size_el;
+                            set_chunked(v, src + size_t(i) * v_size_el, dst_offset, size_t(run), v_size_el);
+                            i += run;
                         }
                     }
                 }

@@ -576,10 +576,19 @@ struct server_prompt_cache {
             int64_t                      n_reuse_slot,
             llama_context              * ctx,
             int32_t                      id_slot,
-            common_context_seq_rm_type   seq_rm_type, bool prewarm = false);
+            common_context_seq_rm_type   seq_rm_type, bool prewarm = false, bool prefer_longest = false);
+
+    // Validated published entry tokens and sorted restorable checkpoint token counts (< tokens.size()).
+    struct published_entry {
+        server_tokens        tokens;
+        std::vector<int64_t> checkpoints;
+    };
 
     // Tokens of a validated published entry, or empty if absent for this model.
     server_tokens published_tokens(const std::string & digest);
+
+    // Tokens and restorable checkpoints of a validated published entry, or empty tokens if absent.
+    published_entry published_prefix(const std::string & digest);
 
     void update();
 
@@ -650,7 +659,8 @@ private:
                                                     int64_t n_reuse_slot, common_context_seq_rm_type seq_rm_type,
                                                     llama_context * ctx,
                                                     const server_prompt_checkpoint ** checkpoint, int64_t * n_tokens,
-                                                    const std::vector<const server_prompt *> & refused = {}, bool prewarm = false);
+                                                    const std::vector<const server_prompt *> & refused = {},
+                                                    bool prewarm = false, bool prefer_longest = false);
     enum class take_result { restored, stale_index, resource_refused, resource_refused_dirty, restore_failed };
     // stale_index and resource_refused leave the sequence untouched. resource_refused_dirty keeps the cached
     // entry for retry while signaling that the slot may have been partially overwritten and must be cleared.
