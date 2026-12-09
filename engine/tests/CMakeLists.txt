@@ -1174,6 +1174,12 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         target_compile_features(test-kv-cache-iswa-state-at PRIVATE cxx_std_17)
         add_test(NAME kv_cache_iswa_state_at COMMAND test-kv-cache-iswa-state-at)
         inferssd_ci_test(test-kv-cache-iswa-state-at kv_cache_iswa_state_at)
+        add_executable(test-kv-cache-ple-image ssd/test-kv-cache-ple-image.cpp)
+        target_include_directories(test-kv-cache-ple-image PRIVATE ../src ../ggml/src)
+        target_link_libraries(test-kv-cache-ple-image PRIVATE llama ggml-cpu)
+        target_compile_features(test-kv-cache-ple-image PRIVATE cxx_std_17)
+        add_test(NAME kv_cache_ple_image COMMAND test-kv-cache-ple-image)
+        inferssd_ci_test(test-kv-cache-ple-image kv_cache_ple_image)
 
         add_executable(test-kv-range-mask ssd/test-kv-range-mask.cpp)
         target_include_directories(test-kv-range-mask PRIVATE ../src ../ggml/src)
@@ -1478,7 +1484,7 @@ endif()
 foreach(unit_test ssd_prefill_cost test-reasoning-budget
                   test-server-runtime-routing test-server-reasoning-effort test-server-usage-events
                   test-dsv41-engram
-                  kv_cache_iswa_state_at)
+                  kv_cache_iswa_state_at kv_cache_ple_image)
     if (TEST ${unit_test})
         set_property(TEST ${unit_test} APPEND PROPERTY LABELS unit)
     endif()
