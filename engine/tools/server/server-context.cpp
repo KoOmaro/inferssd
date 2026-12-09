@@ -674,6 +674,9 @@ struct server_slot {
             // TODO: rework to have a single draft llama_context shared across all slots [TAG_SERVER_SPEC_REWORK]
             //       perform the speculative drafting for all sequences at the same time in a single batch
             const llama_tokens & tokens = prompt.tokens.get_text_tokens();
+            // the position `sampled` is decoded at: after an image it is not the text tokens' count (pos_next()
+            // counts an image's n_pos), and a draft head run in this context (MTP) steps from the one before it
+            const llama_pos pos0 = prompt.tokens.pos_next();
 
             const auto & params_spec = task->params.speculative;
 
@@ -692,12 +695,12 @@ struct server_slot {
                     int chosen_len = -1;
                     spec_draft = common_speculative_draft(
                             spec.get(), params_spec, tokens, sampled,
-                            &spec_adapt, n_draft_max, &chosen_len);
+                            &spec_adapt, n_draft_max, &chosen_len, pos0);
                     spec_draft_len = chosen_len >= 0 ? chosen_len : (int) spec_draft.size();
                 } else {
                     spec_draft = common_speculative_draft(
                             spec.get(), params_spec, tokens, sampled,
-                            nullptr, n_draft_max);
+                            nullptr, n_draft_max, nullptr, pos0);
                 }
                 t_spec_draft_ms = (ggml_time_us() - t_spec_step_start_us) / 1e3;
 

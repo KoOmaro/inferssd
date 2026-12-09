@@ -65,6 +65,10 @@ size_t common_speculative_paired_ingested_tokens(const common_speculative * spec
 // consult adapt->choose() within [n_min, min(impl_n_max, n_draft_cap)], record empty drafts
 // via adapt->on_empty(), write the chosen length to *adapt_len, and mark adapt interrupted
 // when an earlier non-adaptive implementation (e.g. n-gram) handles the step.
+// pos0 is the target's position of id_last, the position after the prompt's last. A prompt with media has positions
+// its text tokens do not count (an image's n_pos), so the caller gives it (the server: its prompt's pos_next());
+// -1 takes the prompt's size, which is right for a prompt of text alone. A draft head run in the target's context
+// (MTP) steps from it.
 llama_tokens common_speculative_draft(
                      common_speculative * spec,
         const common_params_speculative & params,
@@ -72,7 +76,8 @@ llama_tokens common_speculative_draft(
                             llama_token   id_last,
                common_speculative_adapt * adapt       = nullptr,
                                 int32_t   n_draft_cap = -1,
-                                  int *   adapt_len   = nullptr);
+                                  int *   adapt_len   = nullptr,
+                              llama_pos   pos0        = -1);
 
 // informs the speculative decoder that n_accepted tokens were accepted by the target model
 void common_speculative_accept(common_speculative * spec, uint16_t n_accepted);

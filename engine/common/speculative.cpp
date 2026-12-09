@@ -182,10 +182,12 @@ struct common_speculative_state {
         return 0;
     }
 
+    // pos0: the target's position of id_last (common_speculative_draft)
     virtual void draft(
             const common_params_speculative & params,
             const llama_tokens & prompt_tgt,
             llama_token id_last,
+            llama_pos pos0,
             llama_tokens & result) = 0;
 
     virtual void accept(uint16_t n_accepted) = 0;
@@ -350,7 +352,11 @@ struct common_speculative_state_draft : public common_speculative_state {
             const common_params_speculative & params,
             const llama_tokens & prompt_tgt,
             llama_token id_last,
+            llama_pos pos0,
             llama_tokens & result) override {
+        // the draft model has a context and positions of its own
+        GGML_UNUSED(pos0);
+
         const auto & sparams = params.draft;
 
         auto * spec = this;
@@ -848,7 +854,8 @@ struct common_speculative_state_dflash : public common_speculative_state {
     }
 
     void draft(const common_params_speculative & params, const llama_tokens & prompt,
-            llama_token last, llama_tokens & result) override {
+            llama_token last, llama_pos pos0, llama_tokens & result) override {
+        GGML_UNUSED(pos0);
         last_draft_graph_rebuilt = false;
         auto * ctx = draft_context.get();
         auto * mem = llama_get_memory(ctx);
@@ -946,11 +953,13 @@ struct common_speculative_state_eagle3 : public common_speculative_state {
             const common_params_speculative & params,
             const llama_tokens & prompt_tgt,
             llama_token id_last,
+            llama_pos pos0,
             llama_tokens & draft_tokens) override {
         // TODO: implement
         GGML_UNUSED(params);
         GGML_UNUSED(prompt_tgt);
         GGML_UNUSED(id_last);
+        GGML_UNUSED(pos0);
         GGML_UNUSED(draft_tokens);
     }
 
@@ -1092,10 +1101,13 @@ struct common_speculative_state_draft_mtp : public common_speculative_state {
             const common_params_speculative & params,
             const llama_tokens & prompt_tgt,
             llama_token id_last,
+            llama_pos pos0,
             llama_tokens & result) override {
         last_draft_graph_rebuilt = false;
-        // the target's last kept position: the head's first step reads its hidden state
-        const llama_pos pos_last = (llama_pos) prompt_tgt.size() - 1;
+        // the target's last kept position: the head's first step reads its hidden state. It is the one before id_last's
+        // (pos0), not the prompt's text tokens less one: an image's embeddings move the positions on by the image's
+        // n_pos, which the text tokens do not count (and with M-RoPE an image's n_pos is not its token count either)
+        const llama_pos pos_last = pos0 - 1;
         const auto it = std::find(h_pos.begin(), h_pos.end(), pos_last);
         if (it == h_pos.end()) {
             return;
@@ -1190,7 +1202,9 @@ struct common_speculative_state_suffix : public common_speculative_state {
             const common_params_speculative & params,
             const llama_tokens & prompt_tgt,
             llama_token id_last,
+            llama_pos pos0,
             llama_tokens & result) override {
+        GGML_UNUSED(pos0);
         last_draft_graph_rebuilt = false;
         const int32_t target_len = params.draft.n_max;
         if (target_len <= 0 || target_len < n_min(params)) {
@@ -1238,10 +1252,12 @@ struct common_speculative_state_ngram_simple : public common_speculative_state {
             const common_params_speculative & params,
             const llama_tokens & prompt_tgt,
             llama_token id_last,
+            llama_pos pos0,
             llama_tokens & result) override {
 
         result = common_ngram_simple_draft(config, prompt_tgt, id_last);
         GGML_UNUSED(params);
+        GGML_UNUSED(pos0);
     }
 
     void accept(uint16_t n_accepted) override {
@@ -1275,9 +1291,11 @@ struct common_speculative_state_ngram_map_k : public common_speculative_state {
             const common_params_speculative & params,
             const llama_tokens & prompt_tgt,
             llama_token id_last,
+            llama_pos pos0,
             llama_tokens & result) override {
         common_ngram_map_draft(config, prompt_tgt, id_last, result);
         GGML_UNUSED(params);
+        GGML_UNUSED(pos0);
     }
 
     void accept(uint16_t n_accepted) override {
@@ -1345,7 +1363,10 @@ struct common_speculative_state_ngram_mod : public common_speculative_state {
             const common_params_speculative & params,
             const llama_tokens & prompt_tgt,
             llama_token id_last,
+            llama_pos pos0,
             llama_tokens & result) override {
+        GGML_UNUSED(pos0);
+
         const auto & sparams = params.ngram_mod;
 
         n_draft_last = 0;
@@ -1478,8 +1499,10 @@ struct common_speculative_state_ngram_cache : public common_speculative_state {
             const common_params_speculative & params,
             const llama_tokens & prompt_tgt,
             llama_token id_last,
+            llama_pos pos0,
             llama_tokens & result) override {
         GGML_UNUSED(params);
+        GGML_UNUSED(pos0);
 
         if (cache_size < prompt_tgt.size() + 1) {
             llama_tokens tokens_new;
@@ -1973,8 +1996,13 @@ llama_tokens common_speculative_draft(
         llama_token id_last,
         common_speculative_adapt * adapt,
         int32_t n_draft_cap,
-        int * adapt_len) {
+        int * adapt_len,
+        llama_pos pos0) {
     llama_tokens result;
+
+    if (pos0 < 0) {
+        pos0 = (llama_pos) prompt_tgt.size(); // a text prompt's positions are its tokens'
+    }
 
     spec->curr_impl = nullptr; // reset current implementation
     if (adapt_len) {
@@ -2034,7 +2062,7 @@ llama_tokens common_speculative_draft(
         const int64_t t_start_us = ggml_time_us();
         {
             common_time_meas tm(impl->t_draft_us, !impl->gen_perf);
-            impl->draft(impl_params, prompt_tgt, id_last, result);
+            impl->draft(impl_params, prompt_tgt, id_last, pos0, result);
             impl->n_call_draft++;
         }
         const double impl_draft_ms = (ggml_time_us() - t_start_us) / 1e3;
