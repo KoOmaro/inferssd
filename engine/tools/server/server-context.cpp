@@ -184,11 +184,10 @@ static size_t save_slot_state(llama_context * ctx, const std::string & path, lla
     return 0;
 }
 
-// A request's User-Agent header, whatever case the client wrote its name in; it names the app and its version
-// (server_app_texts_of in inferssd/app-versions.h).
-static std::string user_agent_of(const server_http_req & req) {
+// HTTP header names are case-insensitive.
+static std::string header_of(const server_http_req & req, std::string_view lower_name) {
     for (const auto & [key, value] : req.headers) {
-        if (key.size() == 10 && std::equal(key.begin(), key.end(), "user-agent", [](unsigned char a, unsigned char b) {
+        if (key.size() == lower_name.size() && std::equal(key.begin(), key.end(), lower_name.begin(), [](unsigned char a, unsigned char b) {
                 return std::tolower(a) == b;
             })) {
             return value;
@@ -810,9 +809,10 @@ struct server_slot {
 
             state = SLOT_STATE_IDLE;
 
-            // do not keep context of the child slots - the parent's context is enough
-            if (task->is_child()) {
+            // Child slots duplicate the parent; a background slot must be reusable by the next side job.
+            if (task->is_child() || task->side_job_ready_ms) {
                 prompt_clear(false);
+                if (task->side_job_ready_ms) prompt.checkpoints.clear();
             }
 
             reset();
@@ -1038,6 +1038,7 @@ public:
 
     server_queue    queue_tasks;
     server_response queue_results;
+    mutable std::atomic<unsigned> preparing_messages{0};
 
     // note: chat_params must not be refreshed upon existing sleeping state
     server_chat_params chat_params;
@@ -1407,7 +1408,7 @@ private:
         }
         bool saved = false;
         for (server_slot & slot : slots) {
-            if (slot.prompt.n_tokens() == 0 || (slot.task && slot.task->is_child())) {
+            if (slot.prompt.n_tokens() == 0 || (slot.task && (slot.task->is_child() || slot.task->side_job_ready_ms))) {
                 continue;
             }
             SLT_INF(slot, "keeping the slot's state of %d tokens in the prompt cache\n", slot.prompt.n_tokens());
@@ -1978,9 +1979,16 @@ private:
     }
 
     server_slot * get_available_slot(server_task & task, const server_task_lora & task_lora, bool adaptive = false) {
+        const bool side_job = task.side_job_ready_ms != 0;
+        const bool reserve_primary = side_job && (preparing_messages.load() != 0 || queue_tasks.has_pending_foreground_task());
+        const auto eligible = [&](const server_slot & slot) {
+            return !slot.is_processing() && (!side_job ||
+                    (slot.prompt.tokens.empty() && !(reserve_primary && slot.id == 0)));
+        };
         server_slot * ret = task.id_slot == -1 ? nullptr : get_slot_by_id(task.id_slot);
         bool update_cache = false;
         if (task.id_slot != -1) {
+            if (side_job) return ret && eligible(*ret) ? ret : nullptr;
             if (!ret || ret->is_processing()) return ret;
             if (!adaptive) {
                 if (task_lora.reuse_text && ret->prompt_lora_can_reuse(task_lora)) reuse_cached_text(*ret, task);
@@ -1989,7 +1997,7 @@ private:
         }
 
         // find the slot that has at least n% prompt similarity
-        if (ret == nullptr && slot_prompt_similarity != 0.0f && llama_get_causal_attn(ctx)) {
+        if (!side_job && ret == nullptr && slot_prompt_similarity != 0.0f && llama_get_causal_attn(ctx)) {
             float sim_best = 0;
 
             for (server_slot & slot : slots) {
@@ -2044,7 +2052,7 @@ private:
 
             for (server_slot & slot : slots) {
                 // skip the slot if it is not available
-                if (slot.is_processing()) {
+                if (!eligible(slot)) {
                     continue;
                 }
 
@@ -2062,7 +2070,7 @@ private:
             }
         }
 
-        if (ret) {
+        if (ret && !side_job) {
             const bool matching_adapter = ret->prompt_lora_can_reuse(task_lora);
             if (matching_adapter && task_lora.reuse_text &&
                     (!adaptive || int64_t(ret->prompt.tokens.get_common_prefix(task.tokens)) >= task.points.n_shared)) {
@@ -2127,6 +2135,27 @@ private:
         }
 
         return ret;
+    }
+
+    void reject_background_kv(server_slot & slot) {
+        if (slot.state == SLOT_STATE_DONE_PROMPT) {
+            // The batch was assembled, but its prompt did not finish decoding.
+            slot.state = SLOT_STATE_PROCESSING_PROMPT;
+        }
+        send_error(slot, "No free KV space for background request; retry later", ERROR_TYPE_UNAVAILABLE);
+        slot.release();
+    }
+
+    bool reclaim_background_kv() {
+        bool released = false;
+        for (auto & slot : slots) {
+            if (!slot.is_processing() || !slot.task->side_job_ready_ms || slot.prompt.tokens.empty()) {
+                continue;
+            }
+            reject_background_kv(slot);
+            released = true;
+        }
+        return released;
     }
 
     // return true if at least one slot has been cleared
@@ -3303,8 +3332,7 @@ private:
         return true;
     }
 
-    // All prompts use the normal slot selection, eviction and restore path. Keep the original
-    // until the effective prompt is admitted with at least the published checkpoint in place.
+    // Keep the original adaptive prompt until the candidate can reuse its published checkpoint.
     server_slot * admit_task(server_task & task, const server_task_lora & lora) {
         if (task.adaptive.active() && (!prompt_cache || !lora.key || !lora.key->empty() ||
                 !lora_get_enabled_ids(lora.adapters).empty())) {
@@ -3509,7 +3537,7 @@ private:
                             send_error(task, "Prefix exceeds the slot context", ERROR_TYPE_INVALID_REQUEST);
                             break;
                         }
-                    } else {
+                    } else if (!task.side_job_ready_ms) {
                         // The task queue runs between decoded batches. The partial KV in a released
                         // slot is valid and can already serve the incoming request.
                         for (auto & s : slots) {
@@ -3553,6 +3581,10 @@ private:
                     //
 
                     if (slot == nullptr) {
+                        if (task.side_job_ready_ms) {
+                            send_error(task, "No empty slot for background request; retry later", ERROR_TYPE_UNAVAILABLE);
+                            break;
+                        }
                         // if no slot is available, we defer this task for processing later
                         SRV_DBG("no slot is available, defer task, id_task = %d\n", id_task);
                         queue_tasks.defer(std::move(task));
@@ -3593,7 +3625,7 @@ private:
                         break; // drop the task
                     }
 
-                    if (params_base.cache_idle_slots) {
+                    if (params_base.cache_idle_slots && !slot->task->side_job_ready_ms) {
                         for (auto & s : slots) {
                             if (!s.is_processing()) {
                                 slot_save_and_clear(s);
@@ -3972,6 +4004,11 @@ private:
         // track if given slot can be batched with slots already in the batch
         server_slot * slot_batched = nullptr;
 
+        // With shared KV, keep side jobs out of foreground batches so a side job
+        // that runs out of space can fail independently without reclaiming other slots.
+        const bool foreground_batch = params_base.kv_unified && std::any_of(slots.begin(), slots.end(),
+                [](const server_slot & s) { return s.is_processing() && !s.task->side_job_ready_ms; });
+
         auto accept_special_token = [&](server_slot & slot, llama_token token) {
             return params_base.special ||
                 slot.task->params.sampling.preserved_tokens.find(token) != slot.task->params.sampling.preserved_tokens.end();
@@ -3979,7 +4016,7 @@ private:
 
         // first, add sampled tokens from any ongoing sequences
         for (auto & slot : slots) {
-            if (slot.state != SLOT_STATE_GENERATING) {
+            if (slot.state != SLOT_STATE_GENERATING || (foreground_batch && slot.task->side_job_ready_ms)) {
                 continue;
             }
 
@@ -4007,7 +4044,7 @@ private:
         if (params_base.cont_batching || batch.n_tokens == 0) {
             bool force_single_slot_batch = false;
             for (auto & slot : slots) {
-                if (!slot.is_processing()) {
+                if (!slot.is_processing() || (foreground_batch && slot.task->side_job_ready_ms)) {
                     continue;
                 }
 
@@ -4348,8 +4385,9 @@ private:
                         // from here on the slot holds a state of the task's conversation
                         slot.prompt.n_conversation = slot.task->n_conversation_prefix;
 
-                        // this is to signal the client that the request has started processing
-                        if (slot.task->params.stream && !slot.task->sent_prompt_start) {
+                        // A marked stream must still be able to return HTTP 503 until prefill succeeds.
+                        // Its first model output starts the stream.
+                        if (slot.task->params.stream && !slot.task->sent_prompt_start && !slot.task->side_job_ready_ms) {
                             slot.task->sent_prompt_start = true;
                             if (slot.task->params.return_progress) {
                                 send_partial_response(slot, {}, true);
@@ -4451,7 +4489,7 @@ private:
                         alora_disabled_id = enabled_loras[0];
                     }
 
-                    bool do_checkpoint = params_base.n_ctx_checkpoints > 0;
+                    bool do_checkpoint = params_base.n_ctx_checkpoints > 0 && !slot.task->side_job_ready_ms;
 
                     // make checkpoints only for completion tasks
                     do_checkpoint = do_checkpoint && slot.task->type == SERVER_TASK_TYPE_COMPLETION;
@@ -4469,6 +4507,7 @@ private:
                     // (checkpoint_decoded_prompt) rather than by stopping the batch at each checkpoint: with
                     // experts streamed from disk, every extra prompt batch streams the experts again.
                     const bool checkpoint_after_decode = checkpoint_at_align > 0 &&
+                        !slot.task->side_job_ready_ms &&
                         slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
                         (params_base.n_ctx_checkpoints > 0 || prompt_cache);
                     if (checkpoint_after_decode) {
@@ -4481,12 +4520,29 @@ private:
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && input_tokens[slot.prompt.n_tokens()] == LLAMA_TOKEN_NULL) {
                         // process the image
                         size_t n_tokens_out = 0;
-                        int32_t res = input_tokens.process_chunk(ctx, mctx, slot.prompt.n_tokens(), slot.prompt.tokens.pos_next(), slot.id, n_tokens_out);
+                        bool background_kv_full = false;
+                        int32_t res = input_tokens.process_chunk(ctx, mctx, slot.prompt.n_tokens(),
+                                slot.prompt.tokens.pos_next(), slot.id, n_tokens_out, [&]() {
+                                    if (!params_base.kv_unified) {
+                                        return false;
+                                    }
+                                    if (slot.task->side_job_ready_ms) {
+                                        background_kv_full = true;
+                                        return false;
+                                    }
+                                    return reclaim_background_kv();
+                                });
                         if (res != 0) {
                             SLT_ERR(slot, "failed to process image, res = %d\n", res);
-                            send_error(slot, "failed to process image", ERROR_TYPE_SERVER);
-                            slot.release();
-                            continue;
+                            if (background_kv_full) {
+                                reject_background_kv(slot);
+                            } else {
+                                // A partially decoded media chunk has rows that are not in prompt.tokens.
+                                send_error(slot, "failed to process image", ERROR_TYPE_SERVER);
+                                slot.release();
+                                slot.prompt_clear(false);
+                            }
+                            break;
                         }
 
                         slot.n_prompt_tokens_processed += n_tokens_out;
@@ -4499,6 +4555,9 @@ private:
 
                         slot.invalidate_prompt_stage();
                         has_mtmd = true;
+                    }
+                    if (!slot.is_processing()) {
+                        continue; // media failed and release() discarded the task and its input tokens
                     }
 
                     // For recurrent/hybrid memories supporting in-batch keep_at, avoid splitting the final 4 tokens
@@ -4859,6 +4918,14 @@ private:
 
             if (ret != 0) {
 
+                if (ret == 1 && params_base.kv_unified) {
+                    // A waiting side job may still hold rows from a previous batch.
+                    // Reclaim those before the foreground retry can purge an idle conversation.
+                    const bool released = reclaim_background_kv();
+                    if (!foreground_batch) break;
+                    if (released) continue; // shared KV batches never mix foreground and background rows
+                }
+
                 {
                     std::string err;
 
@@ -4988,7 +5055,7 @@ private:
             for (auto & slot : slots) {
                 // optionally send prompt processing progress
                 if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_DONE_PROMPT) {
-                    if (slot.task->params.stream && slot.task->params.return_progress) {
+                    if (!slot.task->side_job_ready_ms && slot.task->params.stream && slot.task->params.return_progress) {
                         send_partial_response(slot, {}, true);
                     }
                 }
@@ -5462,13 +5529,30 @@ void server_context::on_sleeping_changed(std::function<void(bool)> callback) {
 // server_routes
 //
 
+struct server_messages_admission {
+    std::atomic<unsigned> * preparing;
+    explicit server_messages_admission(std::atomic<unsigned> * counter) : preparing(counter) {
+        if (preparing) ++*preparing;
+    }
+    server_messages_admission(const server_messages_admission &) = delete;
+    server_messages_admission & operator=(const server_messages_admission &) = delete;
+    void finish() {
+        if (preparing) {
+            --*preparing;
+            preparing = nullptr;
+        }
+    }
+    ~server_messages_admission() { finish(); }
+};
+
 std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             const server_http_req & req,
             server_task_type type,
             const json & data,
             const std::vector<raw_buffer> & files,
             task_response_type res_type,
-            server_usage_request_ptr usage) {
+            server_usage_request_ptr usage,
+            server_messages_admission * admission) {
     GGML_ASSERT(type == SERVER_TASK_TYPE_COMPLETION || type == SERVER_TASK_TYPE_INFILL);
 
     auto res = create_response();
@@ -5538,6 +5622,10 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     data);
             task.id_slot = json_value(data, "id_slot", -1);
             task.usage   = usage;
+            if (admission && !admission->preparing && task.params.n_cmpl == 1) {
+                task.params.cache_prompt = false;
+                task.side_job_ready_ms = ggml_time_ms() + 150;
+            }
 
             // OAI-compat
             task.params.res_type          = res_type;
@@ -5606,6 +5694,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         }
 
         rd.post_tasks(std::move(tasks));
+        if (admission) admission->finish();
         // from here a request that does not reach its end was cancelled
         set_outcome(SERVER_USAGE_CANCELLED);
     } catch (const std::exception & e) {
@@ -6253,7 +6342,7 @@ void server_routes::init_routes() {
             return std::move(res);
         }
         std::vector<raw_buffer> files;
-        json body = server_chat_convert_responses_to_chatcmpl(raw_body, user_agent_of(req));
+        json body = server_chat_convert_responses_to_chatcmpl(raw_body, header_of(req, "user-agent"));
         SRV_DBG("%s\n", "Request converted: OpenAI Responses -> OpenAI Chat Completions");
         SRV_DBG("converted request: %s\n", body.dump().c_str());
         const bool has_prev = raw_body.contains("previous_response_id") && !raw_body.at("previous_response_id").is_null();
@@ -6309,6 +6398,8 @@ void server_routes::init_routes() {
     };
 
     this->post_anthropic_messages = [this](const server_http_req & req) {
+        server_messages_admission admission(header_of(req, "x-wici-side-job") == "non-evicting" ?
+                nullptr : &ctx_server.preparing_messages);
         auto res = create_response();
         // counted before the body is read, so a request that fails to parse still counts
         return counted(req, [&](const server_usage_request_ptr & usage) {
@@ -6337,7 +6428,7 @@ void server_routes::init_routes() {
             return std::move(res);
         }
         std::vector<raw_buffer> files;
-        json body = server_chat_convert_anthropic_to_oai(raw_body, user_agent_of(req));
+        json body = server_chat_convert_anthropic_to_oai(raw_body, header_of(req, "user-agent"));
         SRV_DBG("%s\n", "Request converted: Anthropic -> OpenAI Chat Completions");
         SRV_DBG("converted request: %s\n", body.dump().c_str());
         if (!params.prefix_cache.empty() && !server_pinned_prefix_header(req).empty()) {
@@ -6353,14 +6444,14 @@ void server_routes::init_routes() {
             body_parsed,
             files,
             TASK_RESPONSE_TYPE_ANTHROPIC,
-            usage);
+            usage, &admission);
         });
     };
 
     this->post_anthropic_count_tokens = [this](const server_http_req & req) {
         auto res = create_response();
         std::vector<raw_buffer> files;
-        json body = server_chat_convert_anthropic_to_oai(json::parse(req.body), user_agent_of(req));
+        json body = server_chat_convert_anthropic_to_oai(json::parse(req.body), header_of(req, "user-agent"));
         SRV_DBG("%s\n", "Request converted: Anthropic -> OpenAI Chat Completions");
         SRV_DBG("converted request: %s\n", body.dump().c_str());
         json body_parsed = oaicompat_chat_params_parse(
