@@ -37,5 +37,7 @@
 
 ## Development
 
+- [Engineering and contribution guide](../AGENTS.md): design principles, review bar, titles, licensing, and pre-PR checks.
+- [Pre-PR verification guide](development/pr-verification.md): local preflight, native test commands, and same-device comparison steps.
 - [GPU prefill overhead](development/prefill-overhead.md): the placement cost model for batched GPU work.
 
