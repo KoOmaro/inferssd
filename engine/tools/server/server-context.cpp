@@ -1951,17 +1951,19 @@ private:
     // The prompt takes the slot's cached token ids where its text continues them (server_tokens_reuse_text): a
     // follow-up whose history renders the previous reply back into other tokens then extends the slot's prompt
     // instead of parting from it inside the reply and prefilling the reply again.
-    void reuse_cached_text(const server_slot & slot, server_task & task) {
+    bool reuse_cached_text(server_slot & slot, server_task & task, const server_tokens * saved = nullptr,
+                           bool prefer_longest = false) {
+        const auto & cached = saved ? *saved : slot.prompt.tokens;
         const llama_tokens * task_tokens = task.tokens.get_tokens_if_text_only();
-        const llama_tokens * slot_tokens = slot.prompt.tokens.get_tokens_if_text_only();
+        const llama_tokens * slot_tokens = cached.get_tokens_if_text_only();
         if (task.type != SERVER_TASK_TYPE_COMPLETION || !task.params.cache_prompt || !task_tokens ||
                 !slot_tokens || slot_tokens->empty() || !llama_get_causal_attn(ctx) ||
-                !slot.prompt.rows_in_place()) {
-            return;
+                (!saved && !slot.prompt.rows_in_place())) {
+            return false;
         }
-        const size_t n_before = slot.prompt.tokens.get_common_prefix(task.tokens);
-        if (n_before == slot.prompt.tokens.size()) {
-            return;
+        const size_t n_before = cached.get_common_prefix(task.tokens);
+        if (n_before == cached.size()) {
+            return false;
         }
         llama_tokens tokens = *task_tokens;
         // text for normal and byte tokens only: the chat prompt keeps a control token's spelling in content literal
@@ -1972,8 +1974,19 @@ private:
                           LLAMA_TOKEN_ATTR_UNUSED));
             return text ? common_token_to_piece(ctx, t, false) : std::string();
         });
-        if (n_after == n_before) {
-            return;
+        if (n_after == n_before || tokens.size() >= size_t(slot.n_ctx)) {
+            return false;
+        }
+        server_tokens candidate(tokens, false);
+        if (saved) {
+            // A stale file or a refused restore must not change the incoming tokenization.
+            if (n_after != cached.size() || n_after >= tokens.size() ||
+                    !prompt_cache->reduces_prefill(slot.prompt, task.tokens, slot.prompt_reuse(task.tokens),
+                                                   tokens.size() - n_after, ctx) ||
+                    !slot.prompt_load(*prompt_cache, candidate, false, prefer_longest) ||
+                    slot.prompt_reuse(candidate) < int64_t(n_after)) {
+                return false;
+            }
         }
         // the prompt's tokens [n_before, end of the replaced text) became the cached [n_before, n_after)
         const int64_t delta = int64_t(tokens.size()) - int64_t(task.tokens.size());
@@ -1985,8 +1998,9 @@ private:
             task.n_conversation_prefix = 0; // ends inside the replaced text: unknown
         }
         SLT_INF(slot, "prompt text continues the cached tokens: shared %zu -> %zu of %zu cached tokens, prompt %zu -> %zu tokens\n",
-                n_before, n_after, slot.prompt.tokens.size(), task.tokens.size(), tokens.size());
-        task.tokens = server_tokens(tokens, false);
+                n_before, n_after, cached.size(), task.tokens.size(), tokens.size());
+        task.tokens = std::move(candidate);
+        return true;
     }
 
     server_slot * get_available_slot(server_task & task, const server_task_lora & task_lora, bool adaptive = false) {
@@ -2134,7 +2148,14 @@ private:
                     ret->prompt.checkpoints.clear();
                     ret->prompt.adapter_key = task_lora.key;
                 }
-                if (task_lora.key && !ret->prompt_load(*prompt_cache, task.tokens, task.prewarm, adaptive)) {
+                bool restored = false;
+                if (task_lora.key && task_lora.reuse_text && !task.prewarm && task.n_conversation_prefix > 0 &&
+                        ret->cache_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL &&
+                        int64_t(ret->prompt.tokens.get_common_prefix(task.tokens)) < task.n_conversation_prefix) {
+                    const auto saved = prompt_cache->conversation_tokens(task.tokens, task.n_conversation_prefix, *task_lora.key);
+                    restored = !saved.empty() && reuse_cached_text(*ret, task, &saved, adaptive);
+                }
+                if (!restored && task_lora.key && !ret->prompt_load(*prompt_cache, task.tokens, task.prewarm, adaptive)) {
                     ret->prompt_clear(false);
                 }
 

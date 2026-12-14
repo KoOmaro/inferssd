@@ -79,6 +79,13 @@ static void test_memory_cache() {
     require(add({ 1, 2, 3, 4, 7, 8, 30, 31, 32 }, 6), "the second conversation is cached");
     require(cache.states.size() == 3, "two conversations behind one shared prefix do not replace each other");
 
+    // A projector-enabled slot can still have a text-only history.
+    const llama_tokens text = { 1, 2, 3, 4, 7, 8, 30, 31, 32 };
+    cache.states.back().tokens = server_tokens(text, true);
+    const server_tokens continuation({ 1, 2, 3, 4, 7, 8, 33, 32, 34 }, true);
+    require(cache.conversation_tokens(continuation, 6, "").get_tokens() == text, "projector with text-only history");
+    cache.states.back().tokens = server_tokens(text, false);
+
     // the first conversation again, its history rendered differently after the opening
     require(add({ 1, 2, 3, 4, 5, 6, 20, 21, 22, 23 }, 6), "the newer state is cached");
     require(cache.states.size() == 3, "the newer state replaces the earlier one");
@@ -89,6 +96,37 @@ static void test_memory_cache() {
     // a state without a known opening (a raw completion) that runs along a conversation removes nothing
     require(add({ 1, 2, 3, 4, 7, 8, 40, 41, 42, 43 }, 0), "a prompt with no known opening is cached");
     require(cache.states.size() == 4, "a prompt with no known opening replaces nothing");
+}
+
+static void test_original_prefill_wins() {
+    server_prompt_cache cache(0, 0);
+    const server_tokens next({ 1, 2, 3, 4, 5, 6, 13, 12, 14, 15, 16, 17, 18 }, false);
+    const auto slot = make_prompt({}, 0);
+    cache.states.push_back(make_prompt({ 1, 2, 3, 4, 5, 6, 13, 12, 14, 15, 16, 17 }, 6));
+    cache.states.push_back(make_prompt({ 1, 2, 3, 4, 5, 6, 10, 11, 12 }, 6));
+    const auto saved = cache.conversation_tokens(next, 6, "");
+    llama_tokens rewritten = next.get_tokens();
+    const auto used = server_tokens_reuse_text(saved.get_tokens(), rewritten, [](llama_token id) -> std::string {
+        return id == 10 ? "a" : id == 11 ? "b" : id == 13 ? "ab" : "";
+    });
+    require(used == 9 && rewritten.size() == 14, "split reply reconciles with five tokens left");
+    const auto improves = [&](int64_t slot_reuse = 0) {
+        return cache.reduces_prefill(slot, next, slot_reuse, rewritten.size() - used, nullptr);
+    };
+    require(!improves(), "the older exact state leaves just one token");
+
+    auto & longer = cache.states.front();
+    longer.tokens = server_tokens({ 1, 2, 3, 4, 5, 6, 13, 12, 14, 15, 16, 17, 19 }, false);
+    require(improves(), "a partial match alone cannot restore the longer state");
+    require(!improves(8), "keep the live slot when the remaining work ties");
+    auto & cp = longer.checkpoints.emplace_back();
+    cp.n_tokens = 10;
+    cp.data = { 1 };
+    require(!improves(), "a restorable checkpoint leaves only three tokens");
+    cp.n_tokens = 8;
+    require(!improves(), "preserve original IDs on a checkpoint tie");
+    cp.n_tokens = 7;
+    require(improves(), "a shorter checkpoint loses to the reconciled state");
 }
 
 struct temp_dir {
@@ -146,6 +184,22 @@ static void test_disk_cache() {
     require(add(b1, f_b1), "the second conversation is cached");
     require(cache.states.size() == 3 && exists(f_a1) && exists(f_b1) && exists(f_prefix),
             "two conversations behind one shared prefix do not replace each other");
+
+    // After an intervening tool request, the same reply 'ab' comes back as one token.
+    const server_tokens next({ 1, 2, 3, 4, 5, 6, 13, 12, 14 }, false);
+    const auto saved = cache.conversation_tokens(next, 6, "");
+    require(saved.get_tokens() == a1.tokens.get_tokens(), "recover the displaced conversation's tokenization");
+    const auto piece = [](llama_token id) -> std::string {
+        return id == 10 ? "a" : id == 11 ? "b" : id == 13 ? "ab" : "";
+    };
+    llama_tokens merged = next.get_tokens();
+    require(server_tokens_reuse_text(saved.get_tokens(), merged, piece) == 9 &&
+            merged == llama_tokens({ 1, 2, 3, 4, 5, 6, 10, 11, 12, 14 }), "same text continues the full state");
+    require(cache.conversation_tokens(next, 6, "other").empty() &&
+            cache.conversation_tokens(next, 0, "").empty() &&
+            cache.conversation_tokens(server_tokens({ 1, 2, 3, 4, 5, 8, 13, 12, 14 }, false), 6, "").empty(),
+            "do not borrow another adapter or conversation");
+    require(cache.conversation_tokens(a1.tokens, 6, "").empty(), "exact token hits need no reconciliation");
 
     // the first conversation again, parting from its earlier state after the opening
     require(add(make_prompt({ 1, 2, 3, 4, 5, 6, 20, 21, 22, 23 }, 6), f_a2), "the newer state is cached");
@@ -1427,6 +1481,7 @@ static void test_responses_recommended_plugins_move() {
 int main() {
     try {
         test_supersedes();
+        test_original_prefill_wins();
         test_memory_cache();
         test_disk_cache();
         test_chat_request_reports_the_opening();

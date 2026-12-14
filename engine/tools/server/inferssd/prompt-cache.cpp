@@ -1521,6 +1521,41 @@ server_prompt_cache::published_entry server_prompt_cache::published_prefix(const
     return {};
 }
 
+server_tokens server_prompt_cache::conversation_tokens(
+        const server_tokens & next, int64_t opening, const std::string & key) const {
+    if (opening <= 0 || !next.get_tokens_if_text_only()) {
+        return {};
+    }
+    std::lock_guard<std::recursive_mutex> index(index_mutex);
+    for (auto it = states.rbegin(); it != states.rend(); ++it) {
+        if (it->read_only || it->adapter_key != key || it->n_conversation != opening ||
+                it->n_tokens() <= opening || !it->rows_in_place()) {
+            continue;
+        }
+        const auto * text = it->tokens.get_tokens_if_text_only();
+        if (!text) {
+            continue;
+        }
+        const int64_t shared = it->tokens.get_common_prefix(next);
+        if (shared >= opening) {
+            return shared == it->n_tokens() ? server_tokens{} : server_tokens(*text, false);
+        }
+    }
+    return {};
+}
+
+bool server_prompt_cache::reduces_prefill(const server_prompt & slot, const server_tokens & original,
+        int64_t slot_reuse, size_t remaining, llama_context * ctx) {
+    std::lock_guard<std::recursive_mutex> index(index_mutex);
+    scan_prefix_dir();
+    const server_prompt_checkpoint * checkpoint = nullptr;
+    int64_t reuse = 0;
+    // Rank complete states and usable checkpoints exactly as load() would, without taking one.
+    best_to_load(slot, original, slot_reuse, COMMON_CONTEXT_SEQ_RM_TYPE_FULL, ctx,
+                 &checkpoint, &reuse, {}, false, false);
+    return int64_t(remaining) < int64_t(original.size()) - reuse;
+}
+
 bool server_prompt_cache::load(
         server_prompt              & prompt,
         const server_tokens        & tokens_new,
