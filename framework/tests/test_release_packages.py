@@ -476,16 +476,28 @@ def test_ci_macos_shards_stay_within_org_concurrency_budget():
         (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"),
         Loader=yaml.BaseLoader,
     )
+    changes = ci["jobs"]["changes"]
+    assert changes["runs-on"] == "ubuntu-24.04"
+    assert "native" in changes["outputs"]
     shards = ci["jobs"]["macos"]["strategy"]["matrix"]["shard"]
     assert 1 <= len(shards) <= 4
     assert "INFERSSD_MACOS_HEAVY_TEST_RUNNER" in ci["jobs"]["macos"]["runs-on"]
-    assert "needs" not in ci["jobs"]["macos"]
-    assert ci["jobs"]["cpu-unit-shard"]["needs"] == "linux-build"
+    assert ci["jobs"]["macos"]["needs"] == "changes"
+    assert "needs.changes.outputs.native == 'true'" in ci["jobs"]["macos"]["if"]
+    assert ci["jobs"]["cpu-unit-shard"]["needs"] == ["changes", "linux-build"]
     assert len(ci["jobs"]["cpu-unit-shard"]["strategy"]["matrix"]["shard"]) == 8
-    assert ci["jobs"]["windows"]["needs"] == "windows-build"
+    assert ci["jobs"]["windows"]["needs"] == ["changes", "windows-build"]
     assert len(ci["jobs"]["windows"]["strategy"]["matrix"]["shard"]) == 8
     assert "cpu-smoke" not in ci["jobs"]
     assert "INFERSSD_WINDOWS_SSD_RUNNER" not in ci["jobs"]["windows-framework"]["runs-on"]
+    assert ci["jobs"]["linux-build"]["needs"] == "changes"
+    assert "needs.changes.outputs.native == 'true'" in ci["jobs"]["linux-build"]["if"]
+    assert ci["jobs"]["windows-build"]["needs"] == "changes"
+    assert "needs.changes.outputs.native == 'true'" in ci["jobs"]["windows-build"]["if"]
+    assert set(ci["jobs"]["cpu-unit"]["needs"]) == {"changes", "linux-build", "cpu-unit-shard"}
+    cpu_unit_run = ci["jobs"]["cpu-unit"]["steps"][0]["run"]
+    assert 'test "$CHANGES_RESULT" = success' in cpu_unit_run
+    assert 'if [ "$NATIVE_CHANGED" != true ]' in cpu_unit_run
     assert ci["jobs"]["linux-build"]["uses"].split("@") == [
         "wici-ai/inferssd/.github/workflows/ci-native-build.yml",
         "main",
@@ -502,6 +514,49 @@ def test_ci_macos_shards_stay_within_org_concurrency_budget():
         "wici-ai/inferssd/.github/workflows/accelerator-build.yml",
         "main",
     ]
+
+
+def test_ci_changes_classifier_and_simulator_coverage():
+    yaml = pytest.importorskip("yaml")
+    import re
+
+    ci = yaml.load(
+        (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"),
+        Loader=yaml.BaseLoader,
+    )
+    # The MoE copy simulator integration test is pure Python and must run in the always-on
+    # python-check job so changes to the simulator or its test are never skipped by native gating.
+    py_runs = "\n".join(s.get("run", "") for s in ci["jobs"]["python-check"]["steps"])
+    assert "tests/integration/test-moe-copy-lru-sim.py" in py_runs
+
+    # Extract and exercise the exact NATIVE_PATTERNS regexes from the changes job.
+    detect_run = ci["jobs"]["changes"]["steps"][0]["run"]
+    raw_patterns = re.findall(r're\.compile\(r"([^"]+)"\)', detect_run)
+    assert raw_patterns
+    patterns = [re.compile(p) for p in raw_patterns]
+
+    def is_native(path: str) -> bool:
+        return any(p.search(path) for p in patterns)
+
+    # Docs-only and pure-Python simulator changes skip native builds (python-check covers them).
+    assert not is_native("docs/README.md")
+    assert not is_native("scripts/moe-copy-lru-sim.py")
+    assert not is_native("scripts/dev/moe-copy-lru-sim.py")
+    assert not is_native("tests/integration/test-moe-copy-lru-sim.py")
+
+    # Native engine, CMake, and native CI script changes trigger native builds.
+    for path in (
+        "engine/src/llama-context.cpp",
+        "CMakeLists.txt",
+        "CMakePresets.json",
+        ".github/workflows/ci.yml",
+        ".github/workflows/ci-native-build.yml",
+        "scripts/inferssd/run-ci-manifest.py",
+        "scripts/ci/run-ci-manifest.py",
+        "scripts/engine-resources.py",
+        "scripts/dev/engine-resources.py",
+    ):
+        assert is_native(path), path
 
 
 def test_ci_manifest_relativizes_partitions_and_executes(tmp_path):
