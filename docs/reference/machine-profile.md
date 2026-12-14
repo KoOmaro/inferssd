@@ -274,10 +274,10 @@ Where a launch measured a routed model's decode steps on this machine, as it is 
 now, with the selected engine, the measured dense time of a one-row step replaces the
 priced one, and `assumptions` says so.
 An explicit target is estimated where a launch runs it as its header describes it: a
-decoder needs no model profile; separated routed experts need one, a layout the SSD
-path runs and expert formats its CPU executor computes. GPU placement follows the GPU
+dense decoder needs no model profile. Routed experts require a [launcher profile](../models/compatibility.md),
+a layout the SSD path runs and expert formats its CPU executor computes. GPU placement follows the GPU
 backends of the selected engine. When its CUDA or ROCm expert tier is active, each
-routed layer's up, gate and down combination must also be executable there. The JSON
+routed layer's up, optional gate and down combination must also be executable there. The JSON
 row gives a null speed and the reason when an executor rejects the format.
 
 **Routed experts.** Routing is not uniform: a few experts take many of the
@@ -305,10 +305,11 @@ can supply a fixed time and a per-byte time. The measured shape remains the
 fallback. Nearest-format proxies and the dense Q8_0 matvec proxy for MoE are
 identified in the report.
 
-**Other expert layouts.** The native SSD store describes separate gate, up and
-down tensors. Fused gate/up and nongated experts can execute in the ordinary
-graph. For a recognized packed expert tensor, the full tensor consumes
-placement capacity, while one token uses only `top_k / expert_count` of its
+**Other expert layouts.** The native SSD store describes up and down projections
+and, for gated experts, a gate projection. A supported merged gate/up tensor
+provides two projections. Each projection counts as one read when selecting
+drive measurements. For a packed expert tensor on the ordinary graph, the full
+tensor consumes placement capacity, while one token uses only `top_k / expert_count` of its
 bytes. The GGUF count, tensor shape and role must agree. Otherwise the estimator
 charges a full scan and reports how many expert bytes lacked validated routing
 metadata. A model can contain both kinds of experts. A shared tensor is counted
