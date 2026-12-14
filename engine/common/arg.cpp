@@ -3354,6 +3354,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--image-gen-url"}, "URL",
+        "external OpenAI-compatible image generation server base URL for /v1/images/generations",
+        [](common_params & params, const std::string & value) {
+            params.image_gen_url = value;
+        }
+    ).set_env("INFERSSD_IMAGE_GEN_URL").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--simple-io"},
         "use basic IO for better compatibility in subprocesses and limited consoles",
         [](common_params & params) {

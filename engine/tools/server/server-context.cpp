@@ -8,6 +8,7 @@
 #include "server-ssd-reservation.h"
 #include "inferssd/app-versions.h"
 #include "inferssd/fast-title.h"
+#include "inferssd/image-gen.h"
 
 #include "build-info.h"
 #include "common.h"
@@ -5932,8 +5933,19 @@ server_routes::server_routes(const common_params & params, server_context & ctx_
         : params(params),
           ctx_server(*ctx_server.impl),
           queue_tasks(ctx_server.impl->queue_tasks),
-          queue_results(ctx_server.impl->queue_results) {
+          queue_results(ctx_server.impl->queue_results),
+          image_gen(std::make_unique<server_image_gen>(params)) {
     init_routes();
+}
+
+server_routes::~server_routes() = default;
+
+void server_routes::request_stop() noexcept {
+    image_gen->request_stop();
+}
+
+void server_routes::shutdown() {
+    image_gen->shutdown();
 }
 
 void server_routes::init_routes() {
@@ -6421,6 +6433,30 @@ void server_routes::init_routes() {
             body_parsed,
             files,
             TASK_RESPONSE_TYPE_OAI_ASR);
+    };
+
+    this->post_images_generations_oai = [this](const server_http_req & req) {
+        auto res = create_response(true);
+        return counted(req, [&](const server_usage_request_ptr & usage) {
+            res->usage = usage;
+            // finish_usage() can finalize a pending request as soon as the main loop stops.
+            if (usage) {
+                usage->set_outcome(SERVER_USAGE_CANCELLED);
+            }
+            auto out = this->image_gen->handle_generations(req.body, req.should_stop);
+            res->status       = out.status;
+            res->content_type = "application/json; charset=utf-8";
+            res->data         = std::move(out.body);
+            if (usage && !out.cancelled) {
+                if (out.status >= 200 && out.status < 300) {
+                    usage->set_outcome(SERVER_USAGE_COMPLETED);
+                } else {
+                    usage->set_outcome(SERVER_USAGE_FAILED);
+                    usage->set_error(out.error_message);
+                }
+            }
+            return std::move(res);
+        });
     };
 
     this->post_anthropic_messages = [this](const server_http_req & req) {
