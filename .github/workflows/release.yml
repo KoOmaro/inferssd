@@ -1,6 +1,7 @@
 name: Release
 
-# Releases a commit of main, its head unless revision names an earlier one, as its version,
+# Releases a commit of main that passed the release check (the check's own account set its commit
+# status `release-check` to success), its head unless revision names an earlier one, as its version,
 # <yymmdd>.<build> (261119.300): the checked macOS and Windows (Vulkan and CUDA) packages of one
 # commit, signed. Each reaches the CDN and the installers' package
 # list, which the desktop app follows, as soon as it is checked, not when the slowest is; then one
@@ -70,6 +71,9 @@ jobs:
   validate:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      contents: read
+      statuses: read
     outputs:
       revision: ${{ steps.version.outputs.revision }}
       tag: ${{ steps.version.outputs.tag }}
@@ -120,6 +124,20 @@ jobs:
           fi
           echo "Releasing $revision as $tag (build $build), after $previous."
           { echo "revision=$revision"; echo "tag=$tag"; echo "build=$build"; echo "previous=$previous"; } >> "$GITHUB_OUTPUT"
+      - name: Require the release check
+        # Before any package is built: only a commit that passed the release check on the
+        # verification devices is released. The check reports as the commit status `release-check`.
+        # Any writer of the repository can publish a status, so only the one from the account the
+        # check publishes as counts, the newest of them decides, and no such status is a refusal.
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVISION: ${{ steps.version.outputs.revision }}
+          # wici-infer, the account the maintainers' release check publishes as.
+          RELEASE_CHECK_PUBLISHER_ID: '368654086'
+        run: |
+          python3 scripts/release/require-release-check.py --repository "$GITHUB_REPOSITORY" \
+            --revision "$REVISION" --publisher-id "$RELEASE_CHECK_PUBLISHER_ID"
 
   macos:
     if: ${{ inputs.platforms == 'all' || inputs.platforms == 'macos' }}
