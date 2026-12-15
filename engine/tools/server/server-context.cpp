@@ -216,6 +216,7 @@ static server_prompt_points server_prompt_points_of(const llama_vocab * vocab, c
     }
     const int64_t n_context = server_prompt_prefix_tokens(vocab, data, tokens, "context_prefix_chars");
     points.n_context = n_context > points.n_shared ? n_context : 0;
+    points.n_page = server_prompt_prefix_tokens(vocab, data, tokens, "page_prefix_chars");
     const int64_t n_kept = std::max(points.n_shared, points.n_context);
     const json context_chars = json_value(data, "context_branch_points_chars", json::array());
     int64_t n_tool_point = 0; // the last point among the tools
@@ -2928,7 +2929,7 @@ private:
             want(n);
         }
         if (n1 == slot.task->n_tokens()) {
-            want(n1 - 4);
+            want(points.keep_position(n0, n1 - 4, slot.task->params.cache_prompt));
         }
         if (params_base.checkpoint_every_nt > 0) {
             const int64_t every = params_base.checkpoint_every_nt;
@@ -4708,8 +4709,10 @@ private:
                         if (prompt_cache) { prompt_cache->fill_kept(ctx, -1); }
                         materialize_all_end_checkpoints();
                         // The buffer was reserved before admission and remains owned by this memory.
-                        GGML_ASSERT(llama_state_seq_keep_at(ctx, slot.id, n_end));
-                        slot.prompt_batch.n_kept                   = n_end;
+                        // Reuse the final in-batch checkpoint for another question about this page.
+                        const auto keep = slot.task->points.keep_position(n_slot_start, n_end, slot.task->params.cache_prompt);
+                        GGML_ASSERT(llama_state_seq_keep_at(ctx, slot.id, keep));
+                        slot.prompt_batch.n_kept                   = keep;
                         slot.prompt_batch.kept_row_end             = batch.n_tokens;
                         slot.prompt_batch.kept_materialize_on_save = true;
                         force_single_slot_batch                    = true;
@@ -4724,7 +4727,8 @@ private:
                             if (llama_state_seq_keep_at(ctx, slot.id, n_kept)) {
                                 slot.prompt_batch.n_kept                   = n_kept;
                                 slot.prompt_batch.kept_row_end             = batch.n_tokens;
-                                slot.prompt_batch.kept_materialize_on_save = false;
+                                // Preserve a branch inside the shared prefix before the final batch reuses the keep buffer.
+                                slot.prompt_batch.kept_materialize_on_save = n_kept < slot.task->points.n_shared;
                                 if (n_tokens_prev == 0) {
                                     force_single_slot_batch = true;
                                 }
@@ -5057,11 +5061,12 @@ private:
             i_next = i + n_tokens;
 
             for (auto & slot : slots) {
-                if (slot.prompt_batch.row_end > 0 && slot.prompt_batch.row_end <= i_next && slot.task) {
-                    checkpoint_decoded_prompt(slot);
-                }
+                // Attach the in-batch checkpoint before saving the shared prefix that contains it.
                 if (slot.prompt_batch.n_kept > 0 && slot.prompt_batch.kept_row_end <= i_next && slot.task) {
                     checkpoint_kept_state(slot);
+                }
+                if (slot.prompt_batch.row_end > 0 && slot.prompt_batch.row_end <= i_next && slot.task) {
+                    checkpoint_decoded_prompt(slot);
                 }
             }
 
