@@ -9908,6 +9908,8 @@ static inline void ggml_fa_v_mad_gqa(
     }
 }
 
+static constexpr int64_t GGML_FA_DECODE_KV_BLOCK = 32;
+
 // GQA-fused, blocked 1-token decode FlashAttention chunk.
 // Processes up to GGML_FA_DECODE_GQA_TILE query heads sharing each KV head simultaneously so each
 // K and V row is loaded and dequantized once from DRAM instead of rk2 times, across all KV types.
@@ -9920,7 +9922,8 @@ static void ggml_compute_forward_flash_attn_ext_decode_gqa_chunk(
         int64_t ic_end,
         size_t partial_stride,
         size_t q_stride,
-        size_t per_thread) {
+        size_t per_thread,
+        int64_t row) {
 
     const ggml_tensor * q    = dst->src[0];
     const ggml_tensor * k    = dst->src[1];
@@ -9933,6 +9936,7 @@ static void ggml_compute_forward_flash_attn_ext_decode_gqa_chunk(
     const int64_t nek1   = k->ne[1];
     const int64_t nek2   = k->ne[2];
     const int64_t rk2    = neq2 / nek2;
+    const char * q_data = (const char *) q->data + row * q->nb[1];
     const size_t  nbq2   = q->nb[2];
     const size_t  nbk1   = k->nb[1];
     const size_t  nbk2   = k->nb[2];
@@ -9969,7 +9973,7 @@ static void ggml_compute_forward_flash_attn_ext_decode_gqa_chunk(
     const bool is_dense_mask  = mask != nullptr && !is_range_mask && !is_sparse_idx;
     const bool shared_mask    = is_dense_mask && mask->ne[2] == 1;
     const ggml_fp16_t * mp0   = shared_mask ? (const ggml_fp16_t *) mask->data : nullptr;
-    const int32_t     * sp    = is_sparse_idx ? (const int32_t *) mask->data : nullptr;
+    const int32_t     * sp    = is_sparse_idx ? (const int32_t *) ((const char *) mask->data + row * mask->nb[1]) : nullptr;
     const bool is_interleaved = (nek2 > 1) && (nbk1 > nbk2 || nbv1 > nbv2) && (!is_dense_mask || shared_mask);
 
     float * thread_base    = (float *) params->wdata + (size_t) params->ith * per_thread;
@@ -9978,7 +9982,7 @@ static void ggml_compute_forward_flash_attn_ext_decode_gqa_chunk(
     float * V32            = q_tile_base + (size_t) neq2 * q_stride;
 
     static constexpr int64_t G_MAX  = GGML_FA_DECODE_GQA_TILE;
-    static constexpr int64_t KV_BLK = 32;
+    static constexpr int64_t KV_BLK = GGML_FA_DECODE_KV_BLOCK;
 
     // Pre-initialize all query heads' partial accumulators and quantized Q rows once per chunk.
     for (int64_t q_head = 0; q_head < neq2; ++q_head) {
@@ -9987,7 +9991,7 @@ static void ggml_compute_forward_flash_attn_ext_decode_gqa_chunk(
         partial[1] = 0.0f;
         memset(partial + 2, 0, (size_t) DV * sizeof(float));
         if (!use_f32_q) {
-            const float * pq = (const float *) ((const char *) q->data + q_head * nbq2);
+            const float * pq = (const float *) (q_data + q_head * nbq2);
             q_to_vec_dot(pq, q_tile_base + (size_t) q_head * q_stride, DK);
         }
     }
@@ -10019,7 +10023,7 @@ static void ggml_compute_forward_flash_attn_ext_decode_gqa_chunk(
             M[g]      = partial[0];
             S[g]      = partial[1];
             VKQ32[g]  = partial + 2;
-            q_f32[g]  = (const float *) ((const char *) q->data + q_head * nbq2);
+            q_f32[g]  = (const float *) (q_data + q_head * nbq2);
             q_q[g]    = q_tile_base + (size_t) q_head * q_stride;
         }
 
@@ -10072,11 +10076,11 @@ static void ggml_compute_forward_flash_attn_ext_decode_gqa_chunk(
         }
 
         // Softmax * V: dequantize each needed V row once and FMA into all ng accumulators.
-        // Skip loading/dequantizing V rows whose normalized weight is <= 1e-8 across all ng heads
-        // (provably bounded across subsequent rescaling and chunk reduction).
+        // Keep the decode shortcut for single tokens only. Verification must preserve
+        // nonzero contributions independently of the weights of neighboring heads.
         float v_thresh[G_MAX];
         for (int64_t g = 0; g < ng; ++g) {
-            v_thresh[g] = S[g] * 1e-8f;
+            v_thresh[g] = q->ne[1] == 1 ? S[g] * 1e-8f : 0.0f;
         }
         for (int t = 0; t < n_valid; ++t) {
             float w[G_MAX];
@@ -10255,14 +10259,15 @@ static void ggml_compute_forward_flash_attn_ext_decode_gqa_chunk(
 }
 
 // Reduction function: combines partial results across KV chunks
-// Partials layout in wdata: [chunk_idx][per_thread], where chunk_partials = [n_q_heads][partial_stride]
+// Partials layout in wdata: [worker][per_thread], where chunk_partials = [n_q_heads][partial_stride]
 static void ggml_flash_attn_ext_reduce_partials(
         const ggml_compute_params * params,
         ggml_tensor * dst,
         const int64_t n_chunks,
         const size_t partial_stride,
         const size_t q_stride,
-        const size_t per_thread) {
+        const size_t per_thread,
+        int64_t row) {
 
     const ggml_tensor * q     = dst->src[0];
     const ggml_tensor * v     = dst->src[2];
@@ -10282,15 +10287,17 @@ static void ggml_flash_attn_ext_reduce_partials(
     // Output layout
     const size_t  nb1 = dst->nb[1];
 
-    // Each thread reduces a subset of query heads
-    for (int64_t q_head = ith; q_head < n_q_heads; q_head += nth) {
+    // Workers of this row are interleaved at stride n_rows.
+    const int64_t n_rows = q->ne[1];
+    const int64_t workers = (nth - 1 - row) / n_rows + 1;
+    for (int64_t q_head = ith / n_rows; q_head < n_q_heads; q_head += workers) {
         float M_final = -INFINITY;
         float S_final = 0.0f;
         memset(VKQ_final, 0, (size_t) DV * sizeof(float));
 
         // Combine partials from all active chunks
         for (int64_t chunk_idx = 0; chunk_idx < n_chunks; ++chunk_idx) {
-            const float * partial   = wdata_base + (size_t) chunk_idx * per_thread + (size_t) q_head * partial_stride;
+            const float * partial   = wdata_base + (size_t) (row + chunk_idx * n_rows) * per_thread + (size_t) q_head * partial_stride;
             const float   M_chunk   = partial[0];
             const float   S_chunk   = partial[1];
             const float * VKQ_chunk = partial + 2;
@@ -10336,8 +10343,7 @@ static void ggml_flash_attn_ext_reduce_partials(
             const float S_inv = 1.0f / S_final;
             ggml_vec_scale_f32(DV, VKQ_final, S_inv);
         }
-        // iq1=0, iq3=0 for decode
-        memcpy((char *) dst->data + q_head * nb1, VKQ_final, (size_t) DV * sizeof(float));
+        memcpy((char *) dst->data + row * dst->nb[2] + q_head * nb1, VKQ_final, (size_t) DV * sizeof(float));
     }
 }
 
@@ -10405,10 +10411,35 @@ static void ggml_compute_forward_flash_attn_ext_f16(
     const int64_t active_len = loop_hi - loop_lo;
 
     const bool kv_is_f32_or_f16 = (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16);
-    const bool use_split_kv_path = !use_ref && (neq1 == 1 && neq3 == 1) && q->type == GGML_TYPE_F32 &&
+    // Require enough workers to at least double row parallelism, with GQA reuse.
+    // Reserve two KV blocks per pool worker to amortize the barrier on short lists.
+    const int64_t kv_blocks = active_len / GGML_FA_DECODE_KV_BLOCK;
+    const bool sparse_verify = is_sparse_idx && neq1 > 1 && neq2 > nek2 && neq1 * neq2 <= nth / 2 &&
+        kv_blocks >= 2 * nth && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16;
+    bool use_split_kv_path = !use_ref && (neq1 == 1 || sparse_verify) && neq3 == 1 && q->type == GGML_TYPE_F32 &&
         nek2 == nev2 && nek2 > 0 && (neq2 % nek2) == 0 &&
         (!is_sparse_idx || n_kv_max <= 0 || n_kv_max >= kv_loop_len) &&
         (active_len >= 128 || nth == 1);
+
+    if (use_split_kv_path && sparse_verify) {
+        // Every worker writes a maximum, sum and V accumulator per query head, then the
+        // reducer reads them back. Budget at most one block of unique FP16 K/V traffic
+        // for the busiest row. On M5 Max the split lost with four heads and eight
+        // workers per row, but won with two heads and four workers per row.
+        const int64_t workers = (nth + neq1 - 1) / neq1;
+        const size_t partial_bytes = 2 * sizeof(float) * workers * neq2 * (2 + DV);
+        const size_t block_bytes = sizeof(ggml_fp16_t) * GGML_FA_DECODE_KV_BLOCK * nek2 * (DK + DV);
+        // Each worker also needs enough of its row to amortize reduction. Four
+        // blocks per worker lost on GB10. Eight improved the four-row case on
+        // M5 Max and on GB10 with fixed placement.
+        use_split_kv_path = kv_blocks >= 8 * workers && partial_bytes <= block_bytes;
+    }
+
+    // A sparse mask's capacity overstates work when it contains padding or holes.
+    for (int64_t row = 0; use_split_kv_path && sparse_verify && row < neq1; ++row) {
+        const auto * indices = (const int32_t *) ((const char *) dst->src[3]->data + row * dst->src[3]->nb[1]);
+        use_split_kv_path = std::all_of(indices, indices + active_len, [=](int32_t i) { return i >= 0 && i < nek1; });
+    }
 
     if (use_split_kv_path) {
         const size_t partial_stride = GGML_PAD((size_t)(2 + DV), GGML_FA_DECODE_ALIGN_F32);
@@ -10417,17 +10448,20 @@ static void ggml_compute_forward_flash_attn_ext_f16(
         const size_t per_thread     = (size_t)neq2 * (partial_stride + q_stride) + v_stride;
         GGML_ASSERT(params->wsize >= sizeof(float) * (size_t)nth * per_thread);
 
-        const int64_t n_chunks = active_len > 0 ? std::min<int64_t>(nth, std::max<int64_t>(1, (active_len + 31) / 32)) : 0;
-
-        if (ith < n_chunks) {
-            const int64_t ic_start = loop_lo + (active_len * ith) / n_chunks;
-            const int64_t ic_end   = loop_lo + (active_len * (ith + 1)) / n_chunks;
+        // Give each row its own subset of the existing per-worker scratch. All rows
+        // compute together, with a single barrier before reading their partials.
+        const int64_t row = ith % neq1;
+        const int64_t chunk = ith / neq1;
+        const int64_t workers = (nth - 1 - row) / neq1 + 1;
+        const int64_t n_chunks = std::min(workers, (active_len + GGML_FA_DECODE_KV_BLOCK - 1) / GGML_FA_DECODE_KV_BLOCK);
+        if (chunk < n_chunks) {
+            const int64_t ic_start = loop_lo + (active_len * chunk) / n_chunks;
+            const int64_t ic_end   = loop_lo + (active_len * (chunk + 1)) / n_chunks;
             ggml_compute_forward_flash_attn_ext_decode_gqa_chunk(
-                params, dst, ic_start, ic_end, partial_stride, q_stride, per_thread);
+                params, dst, ic_start, ic_end, partial_stride, q_stride, per_thread, row);
         }
-
         ggml_barrier(params->threadpool);
-        ggml_flash_attn_ext_reduce_partials(params, dst, n_chunks, partial_stride, q_stride, per_thread);
+        ggml_flash_attn_ext_reduce_partials(params, dst, n_chunks, partial_stride, q_stride, per_thread, row);
     } else {
 
         // total rows in q
