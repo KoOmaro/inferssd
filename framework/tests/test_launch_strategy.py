@@ -16,7 +16,7 @@ import pytest
 from test_engine_runtime import Effects, Owner, policy
 from test_launch_platforms import golden
 from test_machine_identity import FakeHost, linux_tree, nvme_key, write
-from test_machine_probes import PATHS, FakeRunner, replies
+from test_machine_probes import CPU_REPORT, PATHS, FakeRunner, replies
 from test_machine_profile import Clock, linux_machine
 from test_strategy_inputs import (
     Q8_0,
@@ -37,7 +37,7 @@ from inferssd.contracts import ContractError
 from inferssd.engine import command as engine_command
 from inferssd.engine import runtime
 from inferssd.launch import machine as launch_machine
-from inferssd.launch.live import LiveArtifacts
+from inferssd.launch.live import LiveArtifacts, expert_formats
 from inferssd.launch.machine import MachineSource, characteristics
 from inferssd.launch.prepare import prepare
 from inferssd.launch.recorded import RecordedArtifacts
@@ -47,6 +47,8 @@ from inferssd.launch.typed_command import main
 from inferssd.launch.types import Fact, LaunchInput, Reply, Threads
 from inferssd.machine.characteristics import dumps, load
 from inferssd.machine.identity import Command
+from inferssd.machine.probes import Completed
+from inferssd.machine.profile import lacking_formats
 from inferssd.machine.store import LockBusy, default_path
 from inferssd.strategy.weights import dense_weights
 
@@ -589,6 +591,7 @@ def profile_launch(tmp_path, source=MachineSource(), probes=None, runner=None, *
         home=tmp_path / "home",
         clock=Clock(),
         progress=lines.append,
+        formats=options.pop("formats", ()),
     )
     return text, lines, default_path("linux", {}, tmp_path / "home")
 
@@ -611,6 +614,80 @@ def test_first_launch_profiles_and_later_launches_reuse_the_file(tmp_path):
         tmp_path, MachineSource(reprofile=True), runner=remeasured, machine=machine
     )
     assert len(remeasured.calls) == 3 and lines[0] == "measuring this machine again"
+
+
+def test_a_models_unmeasured_weight_formats_are_measured_at_launch_and_kept(tmp_path):
+    machine = linux_machine(tmp_path)
+    text, _, path = profile_launch(tmp_path, runner=FakeRunner(replies()), machine=machine)
+    have = {row["format"] for row in json.loads(text)["compute"]["cpu"]}
+    # A model whose experts use measured formats measures nothing more.
+    unused = FakeRunner({})
+    again, quiet, _ = profile_launch(tmp_path, runner=unused, machine=machine, formats=sorted(have))
+    assert again == text and unused.calls == [] and quiet == []
+    # A format the profile lacks is measured alone, with the probe's usual passes, and kept.
+    row = dict(CPU_REPORT["compute"][0], format="IQ1_M")
+    probe = Completed(0, json.dumps(dict(CPU_REPORT, compute=[row])))
+    runner = FakeRunner(replies(**{"inferssd-cpuprobe": probe}))
+    added, lines, _ = profile_launch(
+        tmp_path, runner=runner, machine=machine, formats=[*sorted(have), "iq1_m"]
+    )
+    assert lines[0] == "measuring this machine's CPU on the model's weight formats IQ1_M"
+    assert runner.calls and all(
+        argv[argv.index("--formats") + 1] == "IQ1_M" for argv, _ in runner.calls
+    )
+    assert {row["format"] for row in json.loads(added)["compute"]["cpu"]} == have | {"IQ1_M"}
+    assert added == path.read_text()
+    kept, quiet, _ = profile_launch(tmp_path, runner=unused, machine=machine, formats=["IQ1_M"])
+    assert kept == added and unused.calls == [] and quiet == []
+
+
+def test_failed_format_probe_keeps_the_saved_profile_and_decode_cache_key(tmp_path):
+    machine = linux_machine(tmp_path)
+    before, _, path = profile_launch(tmp_path, machine=machine)
+    failing = FakeRunner(replies(**{"inferssd-cpuprobe": Completed(1, "", "no such type")}))
+    same, lines, _ = profile_launch(tmp_path, runner=failing, machine=machine, formats=["IQ2_XXS"])
+    assert same == before == path.read_text()
+    assert any("the CPU probe failed for IQ2_XXS" in line for line in lines)
+
+
+def test_missing_memory_probe_does_not_prevent_measuring_cpu_formats(tmp_path):
+    machine = linux_machine(tmp_path)
+    probes = dict(PATHS)
+    del probes["memory"]
+    before, _, path = profile_launch(tmp_path, machine=machine, probes=probes)
+    assert json.loads(before)["sections"]["gpus"]["status"] == "failed"
+    row = dict(CPU_REPORT["compute"][0], format="IQ1_M")
+    probe = Completed(0, json.dumps(dict(CPU_REPORT, compute=[row], skipped=[])))
+    runner = FakeRunner({"inferssd-cpuprobe": probe})
+    added, _, _ = profile_launch(
+        tmp_path, machine=machine, probes=probes, runner=runner, formats=["IQ1_M"]
+    )
+    assert added == path.read_text()
+    assert json.loads(added)["compute"]["cpu"] == json.loads(before)["compute"]["cpu"] + [row]
+
+
+def test_lacking_formats_only_of_a_profile_with_cpu_measurements(tmp_path):
+    text, _, _ = profile_launch(tmp_path, runner=FakeRunner(replies()))
+    saved = json.loads(text)
+    have = sorted({row["format"] for row in saved["compute"]["cpu"]})
+    assert lacking_formats(saved, [have[0].lower(), "IQ1_M", "iq1_m"]) == ("IQ1_M",)
+    assert lacking_formats(None, ["IQ1_M"]) == ()
+    # A profile whose CPU probe failed has no rows at all: its compute section is retried whole.
+    assert lacking_formats(dict(saved, compute={"cpu": []}), ["IQ1_M"]) == ()
+
+
+def test_expert_formats_are_the_engines_routed_weight_types():
+    model = "/models/model.gguf"
+    host = EngineHost(engine_facts(*deepseek_like(), path=model))
+    run = partial(host.command, timeout=120.0)
+    assert expert_formats("/bin/server", model, run) == ("MXFP4",)
+    assert host.asked == [["/bin/server", "--ssd-model-facts", model]]
+
+    class Unreadable:
+        def command(self, argv, timeout=10):
+            return Command(1, "", "error: no such file\n")
+
+    assert expert_formats("/bin/server", model, partial(Unreadable().command, timeout=1)) == ()
 
 
 def test_missing_probes_warn_and_the_launch_continues(tmp_path):
@@ -709,8 +786,9 @@ def test_runtime_measures_once_before_the_run_directory(tmp_path, monkeypatch):
     effects, calls, adapters = Effects(), [], []
     owner = Owner(effects)
 
-    def measured(source, platform, model, probes):
+    def measured(source, platform, model, probes, formats=()):
         calls.append((source, platform, model, probes, list(effects.events)))
+        assert formats == ("MXFP4",)  # the model's routed expert formats, for the machine check
         return dumps(load(X86_FILE))
 
     def live(*args, **options):
@@ -738,8 +816,9 @@ def test_runtime_measures_once_before_the_run_directory(tmp_path, monkeypatch):
     ((given, platform, model, probes, events),) = calls
     assert (given, platform, model, probes, events) == (source, "linux", spec.model, {}, [])
     assert adapters and all(options["machine"] == dumps(load(X86_FILE)) for options in adapters)
-    # Every model's launch measures the machine: the runtime asks the engine nothing first.
-    assert host.asked == []
+    # Every model's launch checks the machine against it: before that the runtime asks the
+    # engine once, for the weight formats of the model's routed experts.
+    assert [argv[1:] for argv in host.asked] == [["--ssd-model-facts", spec.model]]
     engine.stop()
     plain = runtime.Runtime(
         inputs, policy(tmp_path, "linux"), host=object(), emit=lambda _: None, machine=source

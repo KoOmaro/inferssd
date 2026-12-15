@@ -14,9 +14,9 @@ from pathlib import Path
 import pytest
 from test_decode_profiling import setup as gpu_machine
 from test_machine_identity import FakeHost, linux_tree, nvme_key, write
-from test_machine_probes import FakeRunner, replies
+from test_machine_probes import CPU_REPORT, FakeRunner, replies
 from test_machine_profile import GIB, Clock, shards
-from test_strategy_inputs import ENGINE_FIXTURE, Q4_K, Q8_0, engine_facts, moe
+from test_strategy_inputs import ENGINE_FIXTURE, Q3_K, Q4_K, Q8_0, engine_facts, moe
 from test_windows_platform import REGISTRY, MultiGroupKernel, WindowsHost
 
 from inferssd.app import catalog
@@ -105,9 +105,15 @@ def test_profile_uses_the_installed_wrappers_resources(tmp_path):
         environ={"INFERSSD_RESOURCES": str(descriptor)},
     )
     assert code == 0
+    # The server is asked for the model's expert formats, then the probes measure.
     assert {argv[0] for argv, _ in runner.calls} == {
         str(build / "bin" / name)
-        for name in ("inferssd-cpuprobe", "inferssd-memprobe", "inferssd-ssdprobe")
+        for name in (
+            "inferssd-server",
+            "inferssd-cpuprobe",
+            "inferssd-memprobe",
+            "inferssd-ssdprobe",
+        )
     }
     saved = json.loads((tmp_path / "state/inferssd/machine.json").read_text())
     assert all(section["status"] == "ok" for section in saved["sections"].values())
@@ -219,7 +225,10 @@ def test_profile_saves_to_the_state_directory_and_summarizes(tmp_path):
     )
     saved = tmp_path / "state/inferssd/machine.json"
     assert code == 0 and saved.exists()
-    assert runner.calls[0][0][0] == str(build / "bin/inferssd-cpuprobe")
+    assert [argv[0] for argv, _ in runner.calls[:2]] == [
+        str(build / "bin/inferssd-server"),  # the model's expert formats
+        str(build / "bin/inferssd-cpuprobe"),
+    ]
     assert out[0].startswith(f"machine profile {saved} (written ")
     assert out[1] == (
         "identity: linux x86_64, Example CPU 9000, 4 logical CPUs, 31.2 GiB RAM, "
@@ -251,16 +260,50 @@ def test_profile_saves_to_the_state_directory_and_summarizes(tmp_path):
     )
     assert progress[0] == "reading machine identity"
 
-    # A second run finds nothing to measure and leaves the file alone.
+    # A second run asks the server for the model's expert formats, finds nothing to measure and
+    # leaves the file alone.
     before = saved.read_bytes()
-    runner = FakeRunner({})
+    runner = FakeRunner({"inferssd-server": replies()["inferssd-server"]})
     code, again, _ = execute(["--model", files[0], "--build", str(build)], host, runner, tmp_path)
-    assert code == 0 and runner.calls == [] and saved.read_bytes() == before and again == out
+    assert code == 0 and saved.read_bytes() == before and again == out
+    assert [argv[0] for argv, _ in runner.calls] == [str(build / "bin/inferssd-server")]
 
     code, shown, _ = execute(["--show", "--model", files[0]], host, FakeRunner({}), tmp_path)
     assert code == 0 and shown == out
     code, shown, _ = execute(["--show"], host, FakeRunner({}), tmp_path)
     assert code == 0 and shown == out[:7]
+
+
+def test_profile_model_adds_only_missing_expert_formats(tmp_path):
+    host, files, build = machine(tmp_path)
+    args = ["--model", files[0], "--build", str(build)]
+    assert execute(args, host, FakeRunner(replies()), tmp_path)[0] == 0
+    tensors, kv = moe(
+        "deepseek41",
+        layers=1,
+        experts=8,
+        used=2,
+        latent=256,
+        hidden=256,
+        gate=Q4_K,
+        up=Q4_K,
+        down=Q3_K,
+    )
+    facts = engine_facts(tensors, kv, path=files[0])
+    row = dict(CPU_REPORT["compute"][0], format="Q3_K")
+    runner = FakeRunner(
+        {
+            "inferssd-server": Completed(0, json.dumps(facts)),
+            "inferssd-cpuprobe": Completed(
+                0, json.dumps(dict(CPU_REPORT, compute=[row], skipped=[]))
+            ),
+        }
+    )
+    assert execute(args, host, runner, tmp_path)[0] == 0
+    _, (argv, _) = runner.calls
+    assert argv[-2:] == ["--formats", "Q3_K"]
+    saved = json.loads((tmp_path / "state/inferssd/machine.json").read_text())
+    assert saved["compute"]["cpu"] == CPU_REPORT["compute"] + [row]
 
 
 def test_failed_sections_set_the_exit_status(tmp_path):
@@ -946,7 +989,10 @@ def test_cli_entry_uses_installer_environment(tmp_path, monkeypatch):
     assert all(
         section["status"] == "ok" for section in json.loads(output.read_text())["sections"].values()
     )
-    assert runner.calls[0][0][0] == str(build / "bin/inferssd-cpuprobe")
+    assert [argv[0] for argv, _ in runner.calls[:2]] == [
+        str(build / "bin/inferssd-server"),  # the model's expert formats
+        str(build / "bin/inferssd-cpuprobe"),
+    ]
 
 
 @pytest.mark.skipif(os.name == "nt", reason="flock")

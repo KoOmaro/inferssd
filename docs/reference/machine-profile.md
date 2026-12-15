@@ -66,11 +66,10 @@ usage error, a `--model` path that does not exist, or when another
 
 ## Launches
 
-Before a launch starts the server, it checks that the
-characteristics file exists and is current for this machine and for the drive
-that holds the model. When it is not, the launch measures what is missing
-first, printing its progress on stderr. On a new machine this takes one to
-three minutes; later launches find the file current and measure nothing.
+Before starting the server, a launch checks that the characteristics file
+covers this machine, the model's drive and its routed expert weight formats.
+It measures what is missing first, printing progress on stderr. On a new
+machine this takes one to three minutes. Later launches reuse the measurements.
 
 The launch finds the probes next to the server executable, then in the
 [engine resource descriptor](engine-resources.md)'s `probes` map, then in the
@@ -141,7 +140,7 @@ directory and to the settings file the launch generates.
 | --- | --- | --- |
 | `cpu` | sysfs on Linux, `sysctl` on macOS, CPU Sets on Windows; ISA from `inferssd-cpuprobe` | Logical CPUs with core, package, SMT siblings, `cpu_capacity` and maximum frequency; performance and efficiency clusters; whether threads can be pinned; the instruction-set features ggml reports (build options such as OpenMP or repacking are left out) |
 | `memory` | `/proc/meminfo`, `hw.memsize` or `GlobalMemoryStatusEx`; `inferssd-cpuprobe` | Total memory, page size, whether the GPU shares system memory, DRAM read bandwidth per thread count |
-| `compute` | `inferssd-cpuprobe` | ggml CPU matrix-multiply speed per weight format at 1, 2, 4, ... threads up to every CPU, at the performance cluster's size and at every CPU but one (on hybrid CPUs with a wide unprobed gap of at least 5 threads and 1.5x before every CPU but one, replacing the 2-thread point with an even geometric midpoint inside that gap): weight bytes per second for one token, FLOP/s for more tokens, with each point's median call and quartiles; on Linux machines with several CPU clusters, also one token with a thread pinned to each CPU of each cluster and of every CPU, and on the performance cluster's first 1, 2, 4, ... CPUs (rows with `cpus`) |
+| `compute` | `inferssd-cpuprobe` | ggml CPU matrix-multiply speed per weight format (the probe's own set, plus the formats of the routed experts of each model launched or given with `--model`, measured the first time one is needed and kept) at 1, 2, 4, ... threads up to every CPU, at the performance cluster's size and at every CPU but one (on hybrid CPUs with a wide unprobed gap of at least 5 threads and 1.5x before every CPU but one, replacing the 2-thread point with an even geometric midpoint inside that gap): weight bytes per second for one token, FLOP/s for more tokens, with each point's median call and quartiles; on Linux machines with several CPU clusters, also one token with a thread pinned to each CPU of each cluster and of every CPU, and on the performance cluster's first 1, 2, 4, ... CPUs (rows with `cpus`) |
 | `gpus` | `inferssd-memprobe` (CUDA on Linux and Windows, ROCm on Linux) | VRAM size, host-to-device (pinned and pageable), device-to-host and device-to-device copy rates, and device read bandwidth for the GPUs the probe's runtime finds |
 | `storage:<drive>` | `inferssd-ssdprobe`, one per drive | Random-read bandwidth and latency by request size and queue depth, read with the engine's own reader; the knee queue depth per size |
 
@@ -390,8 +389,10 @@ The saved file is reused section by section. A run measures:
   that was busy), except a partial `gpus` section when the machine identity
   lists no memory probe.
 
-`cpu`, `memory` and `compute` come from one CPU-probe run and are measured
-together. When nothing needs measuring, the file is left untouched.
+The CPU probe refreshes `cpu`, `memory` and `compute` together. When only
+weight formats are missing, the probe adds just those rows to `compute`.
+If that measurement fails, the saved file stays unchanged and the next
+launch needing those formats tries again.
 
 ## How long it takes
 
