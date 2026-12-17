@@ -115,9 +115,13 @@ struct tier {
     double ram_us=0,drive_us=0,upload_us_per_expert=0;bool adaptive_admission=false;uint64_t admission_updates=0;
     ssd::place::cost_filter ram_cost,drive_cost;
     uint64_t last_evictions=0;
-    // The sink's RAM cache (ssd_vram_policy_api's set_ram_holds / set_ram_demote).
+    // The sink's RAM cache (ssd_vram_policy_api's set_ram_holds / set_ram_demote / set_ram_demote_async).
     int (*ram_holds)(void *,int32_t,int32_t)=nullptr;void * ram_holds_arg=nullptr;
     ssd_vram_ram_demote_fn ram_demote=nullptr;void * ram_demote_arg=nullptr;
+    ssd_vram_ram_demote_begin_fn ram_demote_begin=nullptr;
+    ssd_vram_ram_demote_end_fn ram_demote_end=nullptr;
+    void * ram_demote_async_arg=nullptr;
+    std::vector<uint8_t> pending_demotes;
     uint64_t demotions_attempted=0,demotions_saved=0;
     // The model's expert formats, the declared layout's (declare): each its role bytes and its decode engine. A slot
     // holds an expert of its class's size (class_bytes); stride is the largest expert's. layer_format: a layer ID's
@@ -257,8 +261,10 @@ struct tier {
     bool deferred_upload=false;
     // aborted: its slot went with a block an OOM or host reclaim gave back; collect reports it, nothing is published.
     // format: the expert's own; the copy may run while a layer of another format is prepared.
+    // demote_*: optional victim D2H rescue chained on deferred_stream before H2D overwrites slot.
     struct deferred_job { uint64_t id; int slot; ssd_vram_request key; const void * data[3]; bool started, completed, aborted;
-        const expert_format * format; };
+        const expert_format * format;
+        uint64_t demote_token; void * demote_dst[3]; const expert_format * demote_format; bool demote_ok; };
     std::deque<deferred_job> deferred; // admission order; completed entries wait for collect
     std::thread upload_thread;std::condition_variable upload_cv;cudaStream_t deferred_stream=nullptr;
     size_t deferred_capacity=32,deferred_peak=0; // uploads in flight before admit waits
@@ -1530,7 +1536,14 @@ struct tier {
         memory_sample("before_release");
         const auto release_start=memory_trace?clock_type::now():clock_type::time_point{};
         drain();drain_deferred();release_group();
-        {std::lock_guard<std::mutex> lock(mutex);deferred.clear();}
+        std::vector<uint64_t> leftover_demotes;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            for(const auto & d:deferred){if(d.demote_token)leftover_demotes.push_back(d.demote_token);}
+            deferred.clear();
+        }
+        pending_demotes.clear();
+        if(ram_demote_end){for(uint64_t tok:leftover_demotes)ram_demote_end(ram_demote_async_arg,tok,0);}
         {
             std::lock_guard<std::mutex> lock(lifecycle_mutex);reclaimer_armed=false;
             cancel_seeds();seed_planned.clear();seed_plan_generation=UINT64_MAX;
@@ -2017,25 +2030,41 @@ struct tier {
             next->started=true;
             const uint64_t id=next->id;const int slot=next->slot;const void * data[3]={next->data[0],next->data[1],next->data[2]};
             const expert_format & F=*next->format;
+            const uint64_t demote_token=next->demote_token;
+            void * const demote_dst[3]={next->demote_dst[0],next->demote_dst[1],next->demote_dst[2]};
+            const expert_format * const demote_fmt=next->demote_format;
             const auto hook=deferred_hook;const auto hook_arg=deferred_hook_arg;
             lock.unlock();
-            const auto t=clock_type::now();std::string error_text;bool locked=false;
+            const auto t=clock_type::now();std::string error_text;bool locked=false;bool demote_ok=false;
             try{
                 if(hook && !hook(hook_arg))throw std::runtime_error("injected deferred VRAM upload error");
                 cuda_check(cudaSetDevice(device));
                 if(!host_readable){cudaPointerAttributes attr{};
                     if(cudaPointerGetAttributes(&attr,data[0])==cudaSuccess)locked=attr.type==cudaMemoryTypeHost;else (void)cudaGetLastError();}
                 char * dst=slot_base(size_t(slot));
+                if(demote_token && demote_fmt && demote_dst[0] && demote_dst[1] && demote_dst[2]){
+                    const char * src=dst;
+                    bool d_ok=true;
+                    for(int r=0;r<3;++r){
+                        const cudaError_t rc=cudaMemcpyAsync(demote_dst[r],src,demote_fmt->payload[r],
+                            cudaMemcpyDeviceToHost,deferred_stream);
+                        if(rc!=cudaSuccess){(void)cudaGetLastError();d_ok=false;break;}
+                        src+=demote_fmt->role_bytes[r];
+                    }
+                    demote_ok=d_ok;
+                }
                 copy_roles(dst,data,F,cudaMemcpyHostToDevice,deferred_stream);
                 cuda_check(cudaStreamSynchronize(deferred_stream));
             }
-            catch(const std::exception & e){error_text=e.what();}
+            catch(const std::exception & e){error_text=e.what();demote_ok=false;}
             lock.lock();
             const auto job=std::find_if(deferred.begin(),deferred.end(),[&](const deferred_job & d){return d.id==id;});
-            if(job!=deferred.end())job->completed=true;
+            if(job!=deferred.end()){job->completed=true;job->demote_ok=demote_ok;}
             if(error_text.empty()){const double us=micros(t);upload_us+=us;++uploads;upload_bytes+=moved_bytes(F);++borrowed_uploads;
-                upload_us_per_expert=upload_us_per_expert>0?0.9*upload_us_per_expert+0.1*us:us;
-                (locked?locked_copies:pageable_copies).add(double(moved_bytes(F))/1e6,us);}
+                if(!demote_token){
+                    upload_us_per_expert=upload_us_per_expert>0?0.9*upload_us_per_expert+0.1*us:us;
+                    (locked?locked_copies:pageable_copies).add(double(moved_bytes(F))/1e6,us);
+                }}
             else if(failure.empty())failure=error_text;
             cv.notify_all();
         }
@@ -2073,8 +2102,7 @@ struct tier {
             cuda_check(cudaStreamSynchronize(upload_stream));
             us=micros(t);
         }
-        upload_us_per_expert=us;
-        {std::lock_guard<std::mutex> lock(mutex);pageable_copies.add(double(F.bytes)/1e6,us);}
+        {std::lock_guard<std::mutex> lock(mutex);upload_us_per_expert=us;pageable_copies.add(double(F.bytes)/1e6,us);}
         std::fprintf(stderr,"[ssd_vram_admission] event=upload_probe upload_us=%.1f bytes=%zu\n",us,F.bytes);
     }
     void copy_upload(const upload_job & job){
@@ -2324,10 +2352,13 @@ struct tier {
             check_roles(cur,r[j].role,"VRAM role bytes are not the layout's");
         }
         table->prepare(r,size_t(count),UINT32_MAX,counted<0?SIZE_MAX:size_t(counted));std::copy(table->hits.begin(),table->hits.end(),slots);
-        if(ram_demote && !unified){
+        pending_demotes.assign(table->admissions.size(),0);
+        if(!unified){
+            const bool async_demote=deferred_upload && ram_demote_begin && ram_demote_end;
             for(size_t j=0;j<table->admissions.size();++j){
                 if(table->admissions[j]>=0 && j<table->has_evicted.size() && table->has_evicted[j]){
-                    demote_victim(table->admissions[j],table->evicted[j],&r[j]);
+                    if(async_demote)pending_demotes[j]=1;
+                    else if(ram_demote)demote_victim(table->admissions[j],table->evicted[j],&r[j]);
                 }
             }
         }
@@ -2491,6 +2522,10 @@ struct tier {
         for(size_t j=0;j<table->admissions.size();++j){
             int slot=table->admissions[j];if(slot<0 || table->slots[slot].valid || table->slots[slot].uploading || std::find(pending_uploads.begin(),pending_uploads.end(),j)!=pending_uploads.end() || !vram_slot_table::same(r,table->requests[j]))continue;
             check_payload(data,now(),"invalid VRAM admission source roles");
+            if(j<pending_demotes.size() && pending_demotes[j]){
+                pending_demotes[j]=0;
+                if(ram_demote && !unified)demote_victim(slot,table->evicted[j],&r);
+            }
             upload_job job{j,slot,{data[0],data[1],data[2]},borrow,&now()};
             if(async_upload){
                 {
@@ -2567,6 +2602,11 @@ struct tier {
         }
         if(!host_copy_stream)cuda_check(cudaStreamCreateWithFlags(&host_copy_stream,cudaStreamNonBlocking));
         for(size_t i=0;i<tasks.size();++i){
+            const size_t j=size_t(tasks[i].job.row);
+            if(reserved[i]>=0 && j<pending_demotes.size() && pending_demotes[j]){
+                pending_demotes[j]=0;
+                if(ram_demote && !unified)demote_victim(reserved[i],table->evicted[j],&table->requests[j]);
+            }
             auto & task=tasks[i];task.scratch=scratch[i];
             char * dst=reserved[i]>=0?slot_base(size_t(reserved[i])):host_scratch+size_t(scratch[i])*stride;
             cuda_check(cudaEventRecord(task.start,host_copy_stream));
@@ -2749,7 +2789,13 @@ struct tier {
         }
         layer_input_ready=false;
         {std::lock_guard<std::mutex> lock(mutex);release_calls();std::fill(host_scratch_busy.begin(),host_scratch_busy.end(),0);}
-        table->finish();work.clear();output_rows.clear();output_weights.clear();
+        for(size_t j=0;j<pending_demotes.size() && j<table->admissions.size();++j){
+            if(pending_demotes[j] && table->admissions[j]>=0){
+                pending_demotes[j]=0;
+                if(ram_demote && !unified)demote_victim(table->admissions[j],table->evicted[j],nullptr);
+            }
+        }
+        table->finish();work.clear();output_rows.clear();output_weights.clear();pending_demotes.clear();
     }
     void prepare_prefill(const ssd_vram_request * r,int count,int * slots){
         if(count<0 || (count && (!r || !slots)) || count>n_experts)
@@ -3025,7 +3071,28 @@ struct tier {
             if(slot<0 || table->slots[slot].valid || table->slots[slot].uploading ||
                     std::find(pending_uploads.begin(),pending_uploads.end(),j)!=pending_uploads.end() || !vram_slot_table::same(r,table->requests[j]))continue;
             check_payload(data,now(),"invalid deferred VRAM admission source roles");
-            {
+            uint64_t demote_token=0;void * demote_dst[3]={nullptr,nullptr,nullptr};const expert_format * demote_fmt=nullptr;
+            if(j<pending_demotes.size() && pending_demotes[j]){
+                pending_demotes[j]=0;
+                const ssd_vram_request & victim=table->evicted[j];
+                if(!unified && !poisoned && !(ram_holds && ram_holds(ram_holds_arg,victim.layer,victim.expert))){
+                    const expert_format * vf=format_of(victim.layer);
+                    bool match=vf!=nullptr;
+                    if(match)for(int role=0;role<3;++role)if(victim.role[role].bytes!=vf->payload[role])match=false;
+                    if(match && ram_demote_begin && ram_demote_end){
+                        const uint64_t tok=ram_demote_begin(ram_demote_async_arg,&victim,demote_dst);
+                        if(tok){
+                            ++demotions_attempted;
+                            demote_token=tok;demote_fmt=vf;
+                        }else if(ram_demote){
+                            demote_victim(slot,victim,&r);
+                        }
+                    }else if(match && ram_demote){
+                        demote_victim(slot,victim,&r);
+                    }
+                }
+            }
+            try{
                 std::unique_lock<std::mutex> lock(mutex);
                 if(!failure.empty())throw std::runtime_error(failure);
                 const auto copying=[&]{return size_t(std::count_if(deferred.begin(),deferred.end(),[](const deferred_job & d){return !d.completed;}));};
@@ -3036,8 +3103,12 @@ struct tier {
                     if(!failure.empty())throw std::runtime_error(failure);
                 }
                 table->reserve_upload(j);
-                deferred.push_back({++deferred_sequence,slot,table->requests[j],{data[0],data[1],data[2]},false,false,false,&now()});
+                deferred.push_back({++deferred_sequence,slot,table->requests[j],{data[0],data[1],data[2]},false,false,false,&now(),
+                    demote_token,{demote_dst[0],demote_dst[1],demote_dst[2]},demote_fmt,false});
                 ++deferred_uploads;deferred_peak=std::max(deferred_peak,deferred.size());
+            }catch(...){
+                if(demote_token && ram_demote_end)ram_demote_end(ram_demote_async_arg,demote_token,0);
+                throw;
             }
             upload_cv.notify_one();*queued=1;
             break;
@@ -3061,6 +3132,7 @@ struct tier {
             deferred_wait_us+=micros(t);
         }
         if(!failure.empty())throw std::runtime_error(failure);
+        std::vector<std::pair<uint64_t,bool>> finished_demotes;
         for(auto it=deferred.begin();it!=deferred.end() && *count<capacity;){
             if(!it->completed){++it;continue;}
             if(!it->aborted){
@@ -3068,7 +3140,13 @@ struct tier {
                 table->publish_upload(size_t(it->slot),it->key);
                 ++deferred_published;
             }
+            if(it->demote_token)finished_demotes.emplace_back(it->demote_token,it->demote_ok);
             aborted[*count]=it->aborted;out[(*count)++]=it->key;it=deferred.erase(it);
+        }
+        lock.unlock();
+        for(const auto & d:finished_demotes){
+            if(ram_demote_end)ram_demote_end(ram_demote_async_arg,d.first,d.second?1:0);
+            if(d.second)++demotions_saved;
         }
     }
     void wait_deferred(){
@@ -3236,6 +3314,9 @@ void policy_set_ram_holds(void * p,int (*holds)(void *,int32_t,int32_t),void * a
 void policy_set_ram_demote(void * p,ssd_vram_ram_demote_fn demote,void * arg){
     auto * t=static_cast<tier *>(p);if(!t)return;
     t->ram_demote=demote;t->ram_demote_arg=arg;}
+void policy_set_ram_demote_async(void * p,ssd_vram_ram_demote_begin_fn begin,ssd_vram_ram_demote_end_fn end,void * arg){
+    auto * t=static_cast<tier *>(p);if(!t)return;
+    t->ram_demote_begin=begin;t->ram_demote_end=end;t->ram_demote_async_arg=arg;}
 void policy_set_homed_layers(void * p,const int32_t * layers,int count){
     auto * t=static_cast<tier *>(p);if(!t)return;
     try{t->set_homed_layers(layers,count);}catch(const std::exception & x){
@@ -3314,9 +3395,10 @@ void * create_configured_tier(const ssd::settings::snapshot * input, const ssd::
 }
 } // namespace
 extern "C" const ssd_vram_policy_api * ssd_vram_policy_get_api(){
-    static const ssd_vram_policy_api api={8,sizeof(ssd_vram_policy_api),policy_set_miss_cost,policy_set_host_demand,
+    static const ssd_vram_policy_api api={9,sizeof(ssd_vram_policy_api),policy_set_miss_cost,policy_set_host_demand,
         policy_set_host_floor,policy_reclaim_host,policy_host_bytes,policy_set_thread_cpus,policy_set_ram_holds,
-        policy_set_homed_layers,policy_device_bytes,policy_release_storage,policy_set_ram_demote};return &api;
+        policy_set_homed_layers,policy_device_bytes,policy_release_storage,policy_set_ram_demote,
+        policy_set_ram_demote_async};return &api;
 }
 extern "C" const ssd_vram_host_api * ssd_vram_host_get_api(){
     static const ssd_vram_host_api api={3,sizeof(ssd_vram_host_api),host_available,host_launch,host_costs,
