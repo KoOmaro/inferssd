@@ -4911,6 +4911,236 @@ static int test_inkling2_exps_scale(const size_t seed, const ggml_log_level log_
     return all_ok ? 0 : 1;
 }
 
+// Regression test for Inkling2 relative-position bias query tiling:
+// verifies derived memory/buffer budget policy (including measured exhaustion vs. missing telemetry),
+// FlashAttention query-tile alignment boundaries, Vulkan GET_ROWS 256-byte offset alignment,
+// graph_max_nodes / build_attn lockstep, actual executed tile widths, and numerical equivalence.
+static int test_inkling2_rel_bias_chunk(size_t seed, ggml_log_level log_level) {
+    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+        if (level >= *(ggml_log_level *) user_data) {
+            fputs(text, stderr);
+        }
+    }, &log_level);
+    llama_backend_init();
+
+    bool all_ok = true;
+
+    // 1. Verify derived budget policy across memory sizes, measured exhaustion, and buffer limits.
+    {
+        const uint64_t mib = 1ull << 20;
+        const uint64_t gib = 1ull << 30;
+        const bool policy_ok =
+            // Missing telemetry (has_mem=false) falls back to the 2048 MiB ceiling (bounded by max_buf/2):
+            llama_inkling2_rel_bias_budget_for_memory(false, 0, 0) == 2048 * mib &&
+            llama_inkling2_rel_bias_budget_for_memory(false, 0, 200 * mib) == 100 * mib &&
+            // Measured exhaustion (has_mem=true, mem=0) returns minimum 1-byte budget -> q_tile=1:
+            llama_inkling2_rel_bias_budget_for_memory(true, 0, 0) == 1ull &&
+            llama_inkling2_rel_bias_budget_for_memory(true, 0, 200 * mib) == 1ull &&
+            llama_inkling2_rel_bias_q_tile(32768, 24, 2048, llama_inkling2_rel_bias_budget_for_memory(true, 0, 0)) == 1 &&
+            // Normal finite memory shares (1/12, no artificial 64 MiB floor or 256 MiB CPU cap):
+            llama_inkling2_rel_bias_budget_for_memory(true, 512 * mib, 0) == (512 * mib) / 12 &&
+            llama_inkling2_rel_bias_budget_for_memory(true, 8 * gib, 0) == (8 * gib) / 12 &&
+            llama_inkling2_rel_bias_budget_for_memory(true, 12 * gib, 0) == 1024 * mib &&
+            llama_inkling2_rel_bias_budget_for_memory(true, 24 * gib, 0) == 2048 * mib &&
+            llama_inkling2_rel_bias_budget_for_memory(true, 48 * gib, 0) == 2048 * mib &&
+            llama_inkling2_rel_bias_budget_for_memory(true, 24 * gib, 200 * mib) == 100 * mib &&
+            // Alignment boundaries for n_head_q=24: >=64 aligns to GGML_FA_TILE_Q (64),
+            // 32..63 -> 32, 16..31 -> 16, <16 -> exact.
+            llama_inkling2_rel_bias_q_tile(4096,    24, 2048, 2048 * mib) == 2048 &&
+            llama_inkling2_rel_bias_q_tile(74641,   24, 2048, 2048 * mib) == 128 &&
+            llama_inkling2_rel_bias_q_tile(90000,   24, 2048, 2048 * mib) == 64 &&
+            llama_inkling2_rel_bias_q_tile(32768,   24, 2048, (8 * gib) / 12) == 64 &&
+            llama_inkling2_rel_bias_q_tile(32768,   24, 2048, 256 * mib) == 32 &&
+            llama_inkling2_rel_bias_q_tile(65536,   24, 2048, 256 * mib) == 16 &&
+            llama_inkling2_rel_bias_q_tile(131072,  24, 2048, 256 * mib) == 10 &&
+            llama_inkling2_rel_bias_q_tile(180224,  24,   16, 512 * mib) == 15 &&
+            llama_inkling2_rel_bias_q_tile(1048576, 24, 2048, 256 * mib) == 1;
+        printf("%s: policy-and-alignment -> %s\n", __func__, policy_ok ? "OK" : "FAIL");
+        all_ok = all_ok && policy_ok;
+    }
+
+    auto decode_range = [](llama_context * ctx, const std::vector<llama_token> & tokens, size_t pos0, size_t pos1) {
+        const size_t n = pos1 - pos0;
+        llama_batch batch = llama_batch_init(int32_t(n), 0, 1);
+        for (size_t i = 0; i < n; ++i) {
+            batch.token[i]     = tokens[pos0 + i];
+            batch.pos[i]       = llama_pos(pos0 + i);
+            batch.n_seq_id[i]  = 1;
+            batch.seq_id[i][0] = 0;
+            batch.logits[i]    = (i + 1 == n) ? 1 : 0;
+        }
+        batch.n_tokens = int32_t(n);
+        if (llama_decode(ctx, batch) != 0) {
+            llama_batch_free(batch);
+            throw std::runtime_error("llama_decode failed during inkling2 rel-bias chunk test");
+        }
+        const float * logits = llama_get_logits_ith(ctx, int32_t(n - 1));
+        const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+        std::vector<float> out(logits, logits + n_vocab);
+        llama_batch_free(batch);
+        return out;
+    };
+
+    struct trace_state {
+        bool                 recording    = false;
+        int64_t              n_head_q     = 4;
+        std::vector<int64_t> gather_tiles;
+        std::vector<int64_t> fa_tiles;
+        bool                 aligned_ok   = true;
+    };
+    auto trace_cb = [](struct ggml_tensor * t, bool ask, void * user_data) -> bool {
+        auto * st = static_cast<trace_state *>(user_data);
+        if (!ask || !st->recording) {
+            return false;
+        }
+        if (t->op == GGML_OP_GET_ROWS && t->src[0] && t->src[1] &&
+                t->src[0]->ne[0] == st->n_head_q && t->src[0]->ne[1] > 1 && t->src[1]->ne[0] >= 64) {
+            st->gather_tiles.push_back(t->src[1]->ne[1]);
+            if ((t->src[0]->view_offs % 256) != 0 || (t->src[1]->view_offs % 256) != 0) {
+                st->aligned_ok = false;
+            }
+        } else if (t->op == GGML_OP_FLASH_ATTN_EXT && t->src[0]) {
+            st->fa_tiles.push_back(t->src[0]->ne[1]);
+        }
+        return false;
+    };
+
+    auto expected_tile_pattern = [](int64_t n_ubatch, int64_t q_tile) {
+        std::vector<int64_t> pat;
+        for (int64_t t0 = 0; t0 < n_ubatch; t0 += q_tile) {
+            pat.push_back(std::min<int64_t>(q_tile, n_ubatch - t0));
+        }
+        return pat;
+    };
+    auto repeats_pattern = [](const std::vector<int64_t> & got, const std::vector<int64_t> & pat) {
+        if (got.empty() || pat.empty() || (got.size() % pat.size()) != 0) {
+            return false;
+        }
+        for (size_t i = 0; i < got.size(); ++i) {
+            if (got[i] != pat[i % pat.size()]) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    auto run_case = [&](uint32_t n_ctx, uint32_t n_ubatch, uint64_t tiled_budget, int64_t expect_q_tile,
+            bool flash_attn, const char * label) {
+        gguf_context_ptr kv = get_gguf_ctx(LLM_ARCH_INKLING2_LOOP, /* moe */ true, n_ctx);
+        llama_model_params mparams = llama_model_default_params();
+        mparams.progress_callback = silent_model_load_progress;
+        ggml_backend_dev_t no_devices[] = { nullptr };
+        mparams.devices = no_devices;
+        size_t s = seed;
+        llama_model_ptr model(llama_model_init_from_user(kv.get(), set_tensor_data, &s, mparams));
+        if (!model) {
+            throw std::runtime_error("failed to init inkling2_loop model");
+        }
+        const std::vector<llama_token> tokens = get_tokens(n_ubatch + 4, 128, seed);
+
+        uint32_t ref_max_nodes = 0;
+        uint32_t cand_max_nodes = 0;
+        trace_state ref_trace, cand_trace;
+        auto eval = [&](uint64_t budget_bytes, uint32_t & out_max_nodes, trace_state & tr) -> std::vector<float> {
+            llama_context_params cparams = llama_context_default_params();
+            cparams.n_ctx           = n_ctx;
+            cparams.n_batch         = n_ubatch;
+            cparams.n_ubatch        = n_ubatch;
+            cparams.n_seq_max       = 1;
+            cparams.kv_unified      = true;
+            cparams.swa_full        = false;
+            cparams.flash_attn_type = flash_attn ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
+            cparams.n_threads       = 4;
+            cparams.n_threads_batch = 4;
+            cparams.cb_eval         = trace_cb;
+            cparams.cb_eval_user_data = &tr;
+            llama_context_ptr ctx(llama_init_from_model(model.get(), cparams));
+            if (!ctx) {
+                throw std::runtime_error("failed to init context for rel-bias chunk test");
+            }
+            ctx->set_inkling2_rel_bias_budget_for_test(budget_bytes);
+            out_max_nodes = ctx->graph_max_nodes(n_ubatch);
+            tr.recording = true;
+            std::vector<float> out = decode_range(ctx.get(), tokens, 0, n_ubatch);
+            tr.recording = false;
+            for (size_t p = n_ubatch; p < tokens.size(); ++p) {
+                const auto next = decode_range(ctx.get(), tokens, p, p + 1);
+                out.insert(out.end(), next.begin(), next.end());
+            }
+            return out;
+        };
+
+        const std::vector<float> ref  = eval(LLAMA_INKLING2_REL_BIAS_BUDGET_MAX_BYTES, ref_max_nodes, ref_trace);
+        const std::vector<float> cand = eval(tiled_budget, cand_max_nodes, cand_trace);
+        const double err = nmse(ref, cand);
+        const auto ref_pat  = expected_tile_pattern(n_ubatch, n_ubatch);
+        const auto cand_pat = expected_tile_pattern(n_ubatch, expect_q_tile);
+        const bool ref_untiled_ok = repeats_pattern(ref_trace.gather_tiles, ref_pat);
+        const bool cand_gather_ok = repeats_pattern(cand_trace.gather_tiles, cand_pat) &&
+            cand_trace.gather_tiles.size() == ref_trace.gather_tiles.size() * cand_pat.size();
+        const bool cand_fa_ok = !flash_attn || (repeats_pattern(cand_trace.fa_tiles, cand_pat) &&
+            cand_trace.fa_tiles.size() == ref_trace.fa_tiles.size() * cand_pat.size());
+        const int64_t tail_q = (n_ubatch % expect_q_tile) ? (n_ubatch % expect_q_tile) : expect_q_tile;
+        const bool crosses_arm_f16_sgemm_cutoff = !flash_attn && (expect_q_tile < 8 || tail_q < 8);
+        // Untiled vs tiled FA crosses GGML_FA_TILE_Q (64) when a tile has < 64 tokens (~8.8e-7 F16
+        // rounding vs one_chunk). Non-FA stays exact (<= 1e-10) unless a narrow (< 8 query) tile
+        // crosses Arm's FP16 llamafile SGEMM cutoff (ggml-cpu/llamafile/sgemm.cpp:3854-3863:
+        // n < 8 falls back from tinyBLAS<8, float16x8_t> to ggml_vec_dot_f16, ~1.7e-8 NMSE on
+        // portable arm64 builds where GGML_USE_LLAMAFILE is active).
+        const double tol = flash_attn ? 1e-5 : (crosses_arm_f16_sgemm_cutoff ? 1e-6 : 1e-10);
+        const bool ok = std::isfinite(err) && err < tol && cand_max_nodes > ref_max_nodes &&
+            ref_untiled_ok && cand_gather_ok && cand_fa_ok && cand_trace.aligned_ok;
+        printf("%s: %s (fa=%d ub=%u budget=%llu q_tile=%lld tiles=%zu aligned=%d nodes=%u->%u) nmse=%.3g -> %s\n",
+            __func__, label, flash_attn ? 1 : 0, n_ubatch, (unsigned long long) tiled_budget,
+            (long long) expect_q_tile, cand_trace.gather_tiles.size(), cand_trace.aligned_ok ? 1 : 0,
+            ref_max_nodes, cand_max_nodes, err, ok ? "OK" : "FAIL");
+        all_ok = all_ok && ok;
+    };
+
+    // Initial 128/140-token batch activates 256 KV cells (both full and SWA layers), n_head=4, DV=32:
+    // bytes_per_q = 256 * 4 * 8 = 8 KiB/tok:
+    //   budget=524288 (512 KiB) -> q_tile=64 (CPU tiled FA GGML_FA_TILE_Q=64)
+    //   budget=262144 (256 KiB) -> q_tile=32 (CPU one_chunk fallback)
+    //   budget=122880 (120 KiB) -> q_tile=15 (misaligned second tile t0=15 -> verifies 256-byte GET_ROWS alignment)
+    //   budget= 32768 ( 32 KiB) -> q_tile= 4 (many small tiles)
+    run_case(1024, 128, 524288, 64, true,  "q-tile-64-even");
+    run_case(1024, 140, 524288, 64, true,  "q-tile-64-tail");
+    run_case(1024, 140, 524288, 64, false, "q-tile-64-tail");
+    run_case(1024, 140, 262144, 32, true,  "q-tile-32-tail");
+    run_case(1024, 140, 122880, 15, true,  "q-tile-15-misalign-tail");
+    run_case(1024, 140, 122880, 15, false, "q-tile-15-misalign-tail");
+    run_case(1024, 143, 122880, 15, false, "q-tile-15-misalign-tail8");
+    run_case(1024, 140,  32768,  4, true,  "q-tile-4-tail");
+
+    // Verify CPU-only context derives a stable host-memory budget (no fixed 256 MiB cap).
+    {
+        gguf_context_ptr kv = get_gguf_ctx(LLM_ARCH_INKLING2_LOOP, /* moe */ true, 1024);
+        llama_model_params mparams = llama_model_default_params();
+        mparams.progress_callback = silent_model_load_progress;
+        ggml_backend_dev_t no_devices[] = { nullptr };
+        mparams.devices = no_devices;
+        size_t s = seed;
+        llama_model_ptr model(llama_model_init_from_user(kv.get(), set_tensor_data, &s, mparams));
+        llama_context_params cparams = llama_context_default_params();
+        cparams.n_ctx = 1024;
+        cparams.n_batch = 128;
+        cparams.n_ubatch = 128;
+        cparams.n_seq_max = 1;
+        cparams.kv_unified = true;
+        cparams.swa_full = false;
+        cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        llama_context_ptr ctx(llama_init_from_model(model.get(), cparams));
+        const uint64_t b1 = ctx ? ctx->inkling2_rel_bias_budget_bytes() : 0;
+        const uint64_t b2 = ctx ? ctx->inkling2_rel_bias_budget_bytes() : 0;
+        const bool ok = ctx && b1 > 0 && b1 == b2 && b1 <= LLAMA_INKLING2_REL_BIAS_BUDGET_MAX_BYTES;
+        printf("%s: cpu-derived-budget (budget=%llu MiB) -> %s\n",
+            __func__, (unsigned long long) (b1 >> 20), ok ? "OK" : "FAIL");
+        all_ok = all_ok && ok;
+    }
+
+    return all_ok ? 0 : 1;
+}
+
 #if defined(INFERSSD_TEST_LONG_CONTEXT_GRAPH)
 // Cross-model long-context no_alloc graph contract test.
 // Build graphs up to 1M tokens within a fixed metadata budget per model. Require equal
@@ -5939,6 +6169,7 @@ int main(int argc, char ** argv) {
     bool dump_ops = false;
     bool spec_drafts = false;
     bool inkling2_exps_scale = false;
+    bool inkling2_rel_bias_chunk = false;
     bool long_context_graph = false;
     bool kpool_tiled_select = false;
     bool dsa_tiled_select = false;
@@ -5991,6 +6222,10 @@ int main(int argc, char ** argv) {
         }
         if (strcmp(argv[i], "--inkling2-exps-scale") == 0) {
             inkling2_exps_scale = true;
+            continue;
+        }
+        if (strcmp(argv[i], "--inkling2-rel-bias-chunk") == 0) {
+            inkling2_rel_bias_chunk = true;
             continue;
         }
         if (strcmp(argv[i], "--long-context-graph") == 0) {
@@ -6078,6 +6313,9 @@ int main(int argc, char ** argv) {
         }
         if (inkling2_exps_scale) {
             return test_inkling2_exps_scale(seed, log_level);
+        }
+        if (inkling2_rel_bias_chunk) {
+            return test_inkling2_rel_bias_chunk(seed, log_level);
         }
         if (kpool_tiled_select) {
             return test_kpool_tiled_select(arch, seed, log_level);
