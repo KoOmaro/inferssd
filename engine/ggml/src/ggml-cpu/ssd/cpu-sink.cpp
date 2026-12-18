@@ -401,6 +401,7 @@ static ssd::host::expert_cache_options sink_cache_options(
     out.cache_allocation = policy.cache_allocation;
     out.cache_keep = policy.cache_keep;
     out.cache_prefill_read = policy.cache_prefill_read;
+    out.cache_prefill_admit = policy.cache_prefill_admit;
     out.cache_elastic = policy.cache_elastic;
     out.cache_partial_reclaim = policy.cache_partial_reclaim;
     out.cache_prefill_slots = policy.cache_prefill_slots;
@@ -640,6 +641,7 @@ struct ssd_cpu_sink {
     std::vector<sink_request> row_requests;
     std::vector<size_t> row_union;
     std::vector<size_t> io_requests;
+    std::vector<uint8_t> prefill_admit_copied;
     sink_cache cache;
     sink_vram vram;
     uint64_t ledger_refusals = 0; // make_room answers that were no
@@ -2275,10 +2277,11 @@ struct ssd_cpu_sink {
     // At load, after the load's passes, before any request (ssd_cpu_sink_preload): the expert caches filled from the
     // drive, which nothing else uses then. No request has named an expert yet, so every expert of a layer is as likely
     // as any other: the GPU tier takes each routed layer's first experts, its empty slots shared alike among the
-    // layers, and the RAM cache the experts after them, as many as each layer's empty slots. What no request uses is as
-    // good as an empty slot to whatever allocates later (the tier's preloaded entries; the RAM cache's entries, which
-    // decode evicts first and a pass's read-ahead takes unless the pass is likely to use them). The tier's experts are
-    // read through the ring's slots, the RAM cache's into their own.
+    // layers, and the RAM cache fills its empty or redundant VRAM-backup slots with experts not held in VRAM (never
+    // evicting unique non-backup entries). What no request uses is as good as an empty slot to whatever allocates later
+    // (the tier's preloaded entries; the RAM cache's entries, which decode evicts first and a pass's read-ahead takes
+    // unless the pass is likely to use them). The tier's experts are read through the ring's slots, the RAM cache's
+    // into their own.
     struct preload_read {
         int32_t layer = -1;
         sink_request expert = {};
@@ -2337,11 +2340,19 @@ struct ssd_cpu_sink {
         if (cache.arena) {
             std::vector<preload_read> batch;
             for (size_t l = 0; l < routed.size(); ++l) {
-                for (int e = first_ram[l]; e < routed[l].second; ++e) {
+                // Skip experts already resident in VRAM (preloaded or warmup-seeded) and reclaim any
+                // warmup-admitted RAM duplicates of VRAM entries so RAM preload maximizes unique coverage.
+                const int n_experts = routed[l].second;
+                std::vector<int32_t> ids(static_cast<size_t>(n_experts));
+                std::iota(ids.begin(), ids.end(), 0);
+                std::vector<uint8_t> held(size_t(n_experts), 0);
+                vram.held(routed[l].first, ids.data(), n_experts, held.data());
+                for (int e = 0; e < n_experts; ++e) {
+                    if (held[size_t(e)]) { continue; }
                     preload_read r;
                     if (!preload_resolve(routed[l].first, e, r)) { ++failed; continue; }
                     r.entry = cache.preload_reserve(r.layer, e, r.expert.role);
-                    if (r.entry == -1) { break; } // the layer has no empty slot left
+                    if (r.entry == -1) { break; } // the layer has no empty or backup slot left
                     if (r.entry < 0) { continue; }
                     for (int role = 0; role < 3; ++role) { r.target[role] = cache.data(r.entry, role); }
                     batch.push_back(r);
@@ -3650,6 +3661,11 @@ struct ssd_cpu_sink {
         out.flush();
     }
 
+    bool direct_prefill_admit(const sink_request & request) const {
+        return request.cache_admit >= 0 &&
+            (!request.vram_ssd_transient || (request.vram_ssd_streaming && !vram.ring_locked));
+    }
+
     void account_read_bytes(const sink_completion & cqe) {
         if (cqe.user_data >= sink_lookahead_tag) { return; } // a read-ahead's: not this run's read
         if (cqe.user_data >= 3 * slots.size()) { throw std::runtime_error("invalid CPU sink CQE target"); }
@@ -3657,7 +3673,8 @@ struct ssd_cpu_sink {
         auto & request = requests[slots[cqe.user_data / 3].request];
         if (trace_enabled) { request.read_bytes += static_cast<uint64_t>(cqe.res); }
         current.read_bytes += static_cast<uint64_t>(cqe.res);
-        if (request.cache_admit >= 0) { current.cache_fill_read_bytes += cqe.res; }
+        const bool cache_fill = direct_prefill_admit(request);
+        if (cache_fill) { current.cache_fill_read_bytes += cqe.res; }
         else { current.ring_read_bytes += cqe.res; }
     }
 
@@ -3795,7 +3812,7 @@ struct ssd_cpu_sink {
                     --slots[index].remaining;
                     return;
                 }
-                const bool cache_fill = request.cache_admit >= 0;
+                const bool cache_fill = direct_prefill_admit(request);
                 const bool external_target = cache_fill ||
                     (request.vram_ssd_transient && !request.vram_ssd_streaming);
                 const bool fixed = ring.read_fixed() && !external_target;
@@ -5101,11 +5118,13 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
     sink->current = {};
     sink->requests.clear();
     sink->begin_observation(layer, false);
+    uint64_t prefill_admit_gen = sink->cache.generation;
     try {
         if (index < 0) { throw std::runtime_error("CPU sink prefill of a layer that is not a routed layer"); }
         sink->begin_participants(false);
-        // The default remains ring-only. CACHE_PREFILL_READ may borrow retained
-        // decode entries under explicit leases after the phase headroom check.
+        // Without cache prefill read enabled, grouped prefill stays ring-only.
+        // CACHE_PREFILL_READ borrows retained entries under explicit leases and
+        // may admit SSD misses into spare slots within prefill headroom.
         if (!sink->slot_imports.persistent && !sink->slot_imports.decode_regions.empty()) {
             sink->slot_import_release_decode();
         }
@@ -5153,6 +5172,8 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
         if (sink->requests.size() != static_cast<size_t>(nexperts)) {
             throw std::runtime_error("CPU expert stream requires nonnegative expert IDs");
         }
+        // Ensure RAM cache slots exist for unhomed layers before planning lookahead or prefill admissions.
+        sink->cache.ensure_prefill_geometry(size_t(batch->nslots), layer);
         // The next layer's read-ahead plan and its RAM cache slots, taken here: the read-ahead is stopped, and neither
         // this layer's reads nor its GPU work has started.
         sink->lookahead_measure(layer, *batch);
@@ -5183,6 +5204,24 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
             }
             if (phase != 1 || slot.state != sink_slot::ready ||
                     slot.request != size_t(request_index)) { return 0; }
+            if (request.cache_admit >= 0 && owner->cache.arena &&
+                    owner->io_error.empty() && !owner->io_cancel) {
+                if (owner->vram.ring_locked) {
+                    lock.unlock();
+                    for (int role = 0; role < 3; ++role) {
+                        const size_t nbytes = request.role[role].nbytes;
+                        if (!nbytes) { continue; }
+                        const size_t copy_bytes = owner->payload_align_zero && request.role[role].payload_nbytes
+                            ? request.role[role].payload_nbytes : nbytes;
+                        std::memcpy(owner->cache.data(request.cache_admit, role),
+                            slot.role[role].data, copy_bytes);
+                    }
+                    lock.lock();
+                }
+                if (size_t(request_index) < owner->prefill_admit_copied.size()) {
+                    owner->prefill_admit_copied[size_t(request_index)] = 1;
+                }
+            }
             slot.state = sink_slot::empty;
             lock.unlock();
             owner->io_cv.notify_all();
@@ -5215,8 +5254,9 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
             }
         }
         // Source order is strict: retained VRAM, then a read-only leased
-        // RAM entry, then a direct read. This lookup does not train or admit the
-        // decode cache and an SSD miss never receives a duplicate RAM slot.
+        // RAM entry, then an SSD read. Lookup itself does not train or admit;
+        // remaining SSD misses may be admitted into spare slots after staging
+        // selection when prefill headroom allows (never duplicating a hit).
         sink->cache.prepare_prefill_read(sink->requests, layer, sink->current);
         // among the hits, the experts the previous layer's call read ahead
         sink->lookahead_count_used();
@@ -5231,6 +5271,13 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
         sink->vram.select_prefill_transient(
             sink->requests, *batch, sink->cache, staging_limit, sink->slots.size(),
             sink->place_table(batch->ntokens, route_bytes));
+        // Populate idle/backup/fresh RAM cache slots for SSD misses so subsequent passes and looped
+        // layers reuse host RAM instead of re-reading the same experts from SSD. Fresh-slot
+        // reservations stay open on prefill_admit_ticket until the layer's reads/copies finish.
+        ssd::host::allocation_ticket prefill_admit_ticket;
+        prefill_admit_gen = sink->cache.prepare_prefill_admit(
+            sink->requests, layer, size_t(batch->nslots), sink->current, &prefill_admit_ticket);
+        sink->prefill_admit_copied.assign(sink->requests.size(), 0);
 
         size_t ssd_transient_count = 0;
         for (const auto & request : sink->requests) {
@@ -5266,9 +5313,12 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
         auto append_io_request = [&](size_t i) {
             auto & request = sink->requests[i];
             request.io_slot = sink->io_requests.size() % sink->slots.size();
+            const bool direct_admit = sink->direct_prefill_admit(request);
             if (!request.vram_ssd_transient || request.vram_ssd_streaming) {
                 for (int role = 0; role < 3; ++role) {
-                    request.read_target[role] = sink->slots[request.io_slot].role[role].data;
+                    request.read_target[role] = direct_admit
+                        ? sink->cache.data(request.cache_admit, role)
+                        : sink->slots[request.io_slot].role[role].data;
                 }
             }
             sink->io_requests.push_back(i);
@@ -5420,6 +5470,10 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
                 std::lock_guard<std::mutex> lock(sink->io_mutex);
                 slot->state = sink_slot::empty;
             }
+            if (request.cache_admit >= 0) {
+                sink->cache.commit_prefill_admit(request.cache_admit, prefill_admit_gen, true, true, &sink->current);
+                request.cache_admit = -1;
+            }
             // Every waiter: with streamed GPU transients the tier's worker waits on io_cv for its read beside the
             // I/O thread waiting for this ring slot, and a single wakeup that reached the worker left both asleep.
             if (slot) { sink->io_cv.notify_all(); }
@@ -5437,6 +5491,18 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
         if (batch->gpu_experts || !sink->vram.prefill_transient.empty()) {
             sink->vram.finish_prefill(batch->output, size_t(sink->latent), *batch);
         }
+        for (size_t i = 0; i < sink->requests.size(); ++i) {
+            auto & request = sink->requests[i];
+            if (request.cache_admit >= 0) {
+                const bool direct = sink->direct_prefill_admit(request);
+                const bool copied = request.vram_ssd_transient &&
+                    i < sink->prefill_admit_copied.size() && sink->prefill_admit_copied[i];
+                sink->cache.commit_prefill_admit(request.cache_admit, prefill_admit_gen, copied, direct,
+                    direct ? &sink->current : nullptr);
+                request.cache_admit = -1;
+            }
+        }
+        if (prefill_admit_ticket) { prefill_admit_ticket.commit(); }
         sink->slot_import_release_pass();
         sink->vram.calibrate_prefill(sink->current.compute_us, *batch, sink->current.read_bytes,
             sink->current.io_us - sink->current.io_credit_wait_us, elapsed_us(start),
@@ -5489,6 +5555,12 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
         sink->slot_import_release_all_regions();
         // the read-ahead stops and the pass ends
         sink->lookahead_quiesce();
+        for (auto & request : sink->requests) {
+            if (request.cache_admit >= 0) {
+                sink->cache.prefetch_done(request.cache_admit, prefill_admit_gen, false, false);
+                request.cache_admit = -1;
+            }
+        }
         sink->cache.release_prefill_leases(sink->requests);
         sink->cache.release();
         sink->vram.set_host_demand(sink->host_demand());
@@ -5593,7 +5665,7 @@ sink_configuration configured(const settings::snapshot * input, const runtime_se
     for (uint32_t cpu : *out.settings.cpus("cpu.io_cpus")) { p.io_cpus.push_back(int(cpu)); }
     p.cache_policy = "count_decay2";
     p.cache_allocation = "uniform";
-    p.cache_keep = p.cache_prefill_read = p.cache_partial_reclaim = p.cache_reclaimable_file = true;
+    p.cache_keep = p.cache_prefill_read = p.cache_prefill_admit = p.cache_partial_reclaim = p.cache_reclaimable_file = true;
     p.cache_reserve_bytes = 512ull << 20;
     return out;
 }

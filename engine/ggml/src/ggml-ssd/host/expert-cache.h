@@ -37,7 +37,7 @@ struct expert_cache_options {
     // experts across layers): an automatic RAM cache then keeps only the slots the next-layer prefetch lands in.
     bool gpu_tier = false;
     std::string cache_policy = "window", cache_allocation = "priority";
-    bool cache_keep = false, cache_prefill_read = false, cache_elastic = false, cache_partial_reclaim = false;
+    bool cache_keep = false, cache_prefill_read = false, cache_prefill_admit = false, cache_elastic = false, cache_partial_reclaim = false;
     size_t cache_prefill_slots = 0;
     std::map<int32_t, size_t> cache_layer_quotas;
 };
@@ -135,6 +135,7 @@ struct expert_cache {
         uint64_t token = 0;
         bool seen = false;
         bool homed = false; // natively held in GPU memory (llama_expert_homes): excluded from RAM cache
+        bool homed_evicted = false; // evicted from GPU homes; cleared once decode observes it still unhomed
         std::map<int32_t, uint64_t> frequency;
         std::map<int32_t, double> count_frequency;
         uint64_t count_step = 0;
@@ -184,6 +185,7 @@ struct expert_cache {
     // the slots.
     uint64_t slot_cost_bytes = 0, metadata_bytes = 0;
     bool prefill_read = false;
+    bool prefill_admit = false;
     bool elastic = false;
     bool partial_reclaim = false;
     size_t prefill_slots = 0;
@@ -350,6 +352,7 @@ struct expert_cache {
         else { throw std::runtime_error("invalid explicit test cache allocation"); }
         keep_across_requests = p.cache_keep;
         prefill_read = p.cache_prefill_read;
+        prefill_admit = p.cache_prefill_admit;
         elastic = p.cache_elastic;
         partial_reclaim = p.cache_partial_reclaim;
         prefill_slots = p.cache_prefill_slots;
@@ -359,6 +362,9 @@ struct expert_cache {
         }
         if (prefill_read && !keep_across_requests) {
             throw std::runtime_error("read-only prefill cache requires retention");
+        }
+        if (prefill_admit && !prefill_read) {
+            throw std::runtime_error("prefill cache admission requires prefill read");
         }
         if (policy == window && allocation == global) {
             throw std::runtime_error("window cache cannot use global allocation");
@@ -469,10 +475,11 @@ struct expert_cache {
     }
     void begin(uint64_t next_epoch, uint64_t next_token, bool decode) {
         if (!decode) {
-            // No run can be in flight under run_mutex. The optional read-only
-            // prefill path may lease retained valid entries, but never trains,
-            // admits or evicts here. Recheck headroom before each grouped
-            // workspace/stream; an error or explicit configure still unmaps.
+            // No run can be in flight under run_mutex. Grouped prefill may
+            // lease retained valid entries read-only and admit SSD misses into
+            // spare slots without evicting decode entries or exceeding headroom.
+            // Recheck headroom before each grouped workspace/stream; an error
+            // or explicit configure still unmaps.
             if (elastic && arena) {
                 shrink_to(prefill_slots, false, "prefill_phase", true);
                 elastic_prefill = true;
@@ -525,6 +532,9 @@ struct expert_cache {
             return;
         }
         demand_suppressed = false;
+        for (auto & l : layers) {
+            if (!l.homed) { l.homed_evicted = false; }
+        }
         return_borrowed(-1); // decode's layers keep their own slots
         // A retained mapping is bound to the model/context epoch even after
         // prefill cleared has_token. Per-entry file identity keys also reject fd reuse.
@@ -634,23 +644,39 @@ struct expert_cache {
         // high VRAM residency yield duplicate backups instead of forcing low-VRAM layers to drop
         // unique RAM-only experts.
         if (tier_held && guard_reclaim && !strict && left > target) {
-            std::vector<std::pair<int, size_t>> redundant;
+            struct redundant_slot {
+                int rank;
+                size_t layer_empty_rem; // descending for rank 0 (water-fill across layers)
+                size_t index;
+            };
+            std::vector<redundant_slot> redundant;
             for (size_t layer_index = 0; layer_index < layers.size(); ++layer_index) {
                 const auto & item = layers[layer_index];
                 find_backups(item, layer_index);
+                std::vector<size_t> layer_empty;
                 for (size_t index = item.begin; index < item.begin + item.count; ++index) {
                     const entry & e = entries[index];
                     if (!idle(e)) { continue; }
-                    if (!e.valid && e.resident) { redundant.emplace_back(0, index); }
-                    else if (e.valid && backup_slots[index - item.begin]) { redundant.emplace_back(1, index); }
+                    if (!e.valid && e.resident) { layer_empty.push_back(index); }
+                    else if (e.valid && backup_slots[index - item.begin]) { redundant.push_back({ 1, 0, index }); }
+                }
+                for (size_t k = 0; k < layer_empty.size(); ++k) {
+                    // Discard from the tail of each layer first, equalizing empty slots across layers
+                    // so early layers (e.g. layer 0) are not hollowed out before preload or prefill.
+                    const size_t idx = layer_empty[layer_empty.size() - 1 - k];
+                    redundant.push_back({ 0, layer_empty.size() - k, idx });
                 }
             }
-            std::sort(redundant.begin(), redundant.end(), [&](const auto & a, const auto & b) {
-                if (a.first != b.first) { return a.first < b.first; }
-                return colder(a.second, b.second);
+            std::sort(redundant.begin(), redundant.end(), [&](const redundant_slot & a, const redundant_slot & b) {
+                if (a.rank != b.rank) { return a.rank < b.rank; }
+                if (a.rank == 0) {
+                    if (a.layer_empty_rem != b.layer_empty_rem) { return a.layer_empty_rem > b.layer_empty_rem; }
+                    return a.index > b.index;
+                }
+                return colder(a.index, b.index);
             });
             for (size_t k = 0; k < redundant.size() && left > target; ++k, --left) {
-                give_back(redundant[k].second);
+                give_back(redundant[k].index);
             }
         }
         if (left > target) {
@@ -894,12 +920,20 @@ struct expert_cache {
         bool changed = false;
         bool any_newly_homed = false;
         bool any_newly_unhomed = false;
-        for (auto & l : layers) {
+        std::vector<uint8_t> newly_unhomed(layers.size(), 0);
+        for (size_t i = 0; i < layers.size(); ++i) {
+            auto & l = layers[i];
             const bool now_homed = std::binary_search(homed_ids.begin(), homed_ids.end(), l.id);
             if (now_homed != l.homed) {
                 l.homed = now_homed;
                 changed = true;
-                if (now_homed) { any_newly_homed = true; } else { any_newly_unhomed = true; }
+                if (now_homed) {
+                    l.homed_evicted = false;
+                    any_newly_homed = true;
+                } else {
+                    newly_unhomed[i] = 1;
+                    any_newly_unhomed = true;
+                }
             }
         }
         if (!changed || !stride || entries.empty()) { return; }
@@ -966,6 +1000,11 @@ struct expert_cache {
                     for (size_t k = 0; k < drop; ++k) { give_back(candidates[k]); }
                 }
                 enable_to(target);
+                if (!active) {
+                    for (size_t i = 0; i < layers.size(); ++i) {
+                        if (newly_unhomed[i]) { layers[i].homed_evicted = true; }
+                    }
+                }
             }
         }
         stats.capacity_bytes = stats.enabled_bytes;
@@ -1573,9 +1612,16 @@ struct expert_cache {
     // (adopt: at load, or by the request's prefill read-ahead), "prefill".
     // A room-sized cache grows here past the size it had, up to every slot of its arena, so a cache that started
     // short of memory takes the room that frees up later; one that had no room for its metadata learns its geometry
-    // again at this request. A grow leaves one slot of room unused: the cache changes by whole slots, and a slot
-    // enabled into the last of the room would be taken back by the next dip smaller than a slot, when it is filled.
+    // again at this request. A grow leaves a cushion of room unused: one largest slot when bootstrapping from zero
+    // enabled slots, or the maximum of one largest slot and OS working-set headroom (arena_regrow_headroom_bytes())
+    // when enabled slots already exist, because the cache changes by whole slots and a slot enabled into the last of
+    // the room would be taken back or refaulted on the next dip.
     // `after` "decode": a later decode token of a room-sized cache; quiet: no line unless it grew.
+    uint64_t regrow_cushion_bytes(size_t before) const noexcept {
+        return before > 0
+            ? std::max<uint64_t>(slot_cost_bytes, ssd::platform::arena_regrow_headroom_bytes())
+            : slot_cost_bytes;
+    }
     void regrow(const char * after, bool quiet = false) {
         if (!partial_reclaim || elastic || !stride || paused) { return; }
         const bool sized = room_sized();
@@ -1599,9 +1645,11 @@ struct expert_cache {
                     }
                 }
             }
-            // the room past the metadata, the slots owed and one largest slot
+            // the room past the metadata, the slots owed, and the regrowth cushion (the maximum of one largest slot
+            // and OS working-set headroom when enabled slots already exist, or one largest slot when before == 0)
             const uint64_t room = surplus > metadata_bytes ? surplus - metadata_bytes : 0;
-            const uint64_t spare = room > add(owed_bytes, slot_cost_bytes) ? room - owed_bytes - slot_cost_bytes : 0;
+            const uint64_t cushion = regrow_cushion_bytes(before);
+            const uint64_t spare = room > add(owed_bytes, cushion) ? room - owed_bytes - cushion : 0;
             const auto added_touch = [&](size_t target) {
                 const auto wanted = uniform_wanted(target, true);
                 uint64_t total = 0;
@@ -1860,10 +1908,14 @@ struct expert_cache {
     // resident slot left to take, an enabled one whose pages no admission has committed yet (all of them before the
     // arena is mapped), whose read waits for take_fresh's room and for page_in.
     // Returns -2 when the expert is already cached or on its way, -1 when there is no slot.
+    enum class reserve_mode {
+        any,            // empty -> VRAM backup -> coldest valid (unless kept) -> fresh
+        protect_unique, // empty -> VRAM backup -> fresh (never evicts unique non-backup valid entries)
+    };
     int prefetch_reserve(int32_t layer_id, int32_t expert, const ssd_cpu_sink_source * roles,
             const std::vector<uint8_t> * keep = nullptr, prefetch_prior * prior = nullptr, bool fresh = false) {
         if (!(active || prefill_read) || paused || !stats.budget_bytes || !(arena || fresh) || !stride) { return -1; }
-        return reserve_slot(layer_id, expert, roles, keep, false, prior, fresh);
+        return reserve_slot(layer_id, expert, roles, keep, reserve_mode::any, prior, fresh);
     }
     // A grouped prefill's read-ahead into a cache no decode token has sized: on unified memory beside a GPU tier that
     // keeps experts, the load step leaves the RAM cache to the first decode token, so the first prompt finds it without
@@ -1876,16 +1928,61 @@ struct expert_cache {
         try { return geometry(max_requests) && !entries.empty(); }
         catch (const std::exception &) { return false; }
     }
-    // The room for a grouped prefill's read-ahead to page in `slots` fresh slots (prefetch_reserve), priced as a decode
-    // admission prices its first touches (prepare), and the arena when the cache has none yet. Free room only: a take
-    // that is short runs the reclaimer, which would give back slots the pass is about to read, so a shortage refuses
-    // it (an empty ticket) and changes nothing. The ticket stays open until the slots are paged in and counted
-    // (paged_in), as an admission's stays open over its first touches.
-    allocation_ticket take_fresh(uint64_t slots) {
+    // Ensure geometry and enabled slots are ready for grouped prefill admission (for example when routed
+    // layers were natively homed on GPU at load time and later evicted to SSD under context growth).
+    // Only regrows when the cache (or the target unhomed layer) currently has zero enabled slots so an
+    // already-populated load-time cache does not over-enable fresh slots against the host reserve.
+    bool ensure_prefill_geometry(size_t max_requests, int32_t layer_id = -1) {
+        if (!prefill_admit || !prefill_read || !keep_across_requests || !gives_room_back() || elastic || paused ||
+                !stats.budget_bytes || layers.empty()) {
+            return false;
+        }
+        if (!stride && !readahead_geometry(std::max<size_t>(1, max_requests))) { return false; }
+        if (room_sized() && active_layers() > 0) {
+            bool needs_regrow = false;
+            if (layer_id >= 0) {
+                const auto found = std::find_if(layers.begin(), layers.end(),
+                    [&](const layer & l) { return l.id == layer_id; });
+                if (found != layers.end() && !found->homed && found->count > 0) {
+                    needs_regrow = std::none_of(
+                        entries.begin() + std::ptrdiff_t(found->begin),
+                        entries.begin() + std::ptrdiff_t(found->begin + found->count),
+                        [](const entry & e) { return e.enabled; });
+                }
+            } else {
+                needs_regrow = enabled_slots() == 0;
+            }
+            if (needs_regrow) { regrow("prefill", true); }
+        }
+        return stride != 0 && !entries.empty();
+    }
+    // Maximum number of fresh slots (up to `want`) that fit within free host-ledger headroom without reclaim.
+    // keep_cushion leaves one largest slot of headroom for room-sized caches; fresh prefill admission keeps that
+    // single-slot floor rather than regrow's OS working-set headroom so bootstrap admission is not blocked.
+    size_t fit_fresh_slots(size_t want, uint64_t slot_touch, bool keep_cushion) {
+        if (!want || !stride || entries.empty() || !slot_touch) { return 0; }
+        uint64_t surplus = 0;
+        if (check_room(0, nullptr, &surplus, true) != room_ok) { return 0; }
+        const uint64_t overhead = arena ? 0 : 64 * 1024;
+        const uint64_t cushion = keep_cushion && room_sized() ? slot_cost_bytes : 0;
+        const uint64_t floor = add(overhead, cushion);
+        const uint64_t usable = surplus > floor ? surplus - floor : 0;
+        return std::min<size_t>(want, size_t(usable / slot_touch));
+    }
+    // The room for a grouped prefill's read-ahead or demand admission to page in `slots` fresh slots, priced as a
+    // decode admission prices its first touches (prepare), and the arena when the cache has none yet. Free room only:
+    // try_take_free reserves atomically under the arbiter lock. A concurrent shortage returns an empty ticket
+    // and leaves existing decode entries untouched. The ticket stays open
+    // until the slots are paged in and counted (paged_in), as an admission's stays open over its first touches.
+    allocation_ticket take_fresh(uint64_t slots, uint64_t per_slot_touch = 0) {
         if (!slots || !stride || entries.empty()) { return {}; }
-        const uint64_t extra = add(first_touch_bytes(slots), arena ? 0 : 64 * 1024);
-        if (check_room(extra, nullptr, nullptr, true) != room_ok) { return {}; }
-        auto ticket = take_guard(extra);
+        const uint64_t touch = per_slot_touch ? multiply(slots, per_slot_touch) : first_touch_bytes(slots);
+        const uint64_t extra = add(touch, arena ? 0 : 64 * 1024);
+        stats.last_guard_extra_bytes = extra;
+        stats.peak_guard_extra_bytes = std::max(stats.peak_guard_extra_bytes, extra);
+        auto ticket = ledger.client->try_take_free(extra, 0, ssd::host::requester::ram_cache, true,
+            ssd::host::allocation_class::tracked);
+        last_room = ticket.value.observation();
         if (!ticket) { return {}; }
         if (!arena) {
             if (map_arena()) { release(); return {}; }
@@ -1893,46 +1990,62 @@ struct expert_cache {
         }
         return std::move(ticket.value);
     }
-    // A read-ahead's fresh slot that the I/O thread paged in before its read (page_in): resident from here, counted as
-    // an admission counts the slots it touches (prepare). Before prefetch_done, which publishes only resident slots.
-    void paged_in(int index, uint64_t reserved_generation) {
+    // A fresh inflight slot that was paged in before its read (page_in): resident from here, counted as an admission
+    // counts the slots it touches (prepare). Before prefetch_done, which publishes only resident slots.
+    void paged_in(int index, uint64_t reserved_generation, uint64_t * new_slot_bytes = nullptr) {
         if (index < 0 || size_t(index) >= entries.size() || reserved_generation != generation) { return; }
         auto & e = entries[size_t(index)];
         if (!e.inflight || e.resident || e.generation != reserved_generation) { return; }
         count_page_tables(slot_tables(size_t(index)));
+        const uint64_t bytes = slot_bytes(size_t(index));
         if (e.was_released) {
-            stats.refaulted_bytes = add(stats.refaulted_bytes, slot_bytes(size_t(index)));
+            stats.refaulted_bytes = add(stats.refaulted_bytes, bytes);
             e.was_released = false;
         }
         e.resident = true;
-        stats.committed_bytes = add(stats.committed_bytes, slot_bytes(size_t(index)));
+        stats.committed_bytes = add(stats.committed_bytes, bytes);
         stats.peak_bytes = std::max(stats.peak_bytes, stats.committed_bytes);
+        if (new_slot_bytes) { *new_slot_bytes = add(*new_slot_bytes, bytes); }
     }
-    // At load (the sink's preload), before any request: an empty slot of the layer for an expert no request has named,
-    // its read to follow as a prefetch's (prefetch_done publishes it). -1 when the layer has no empty slot.
+    // At load (the sink's preload), before any request: an empty or redundant VRAM-backup slot of the layer
+    // for an expert not yet cached, its read to follow as a prefetch's (prefetch_done publishes it).
+    // Never evicts unique non-backup entries; returns -1 when none is available and -2 when already cached.
     int preload_reserve(int32_t layer_id, int32_t expert, const ssd_cpu_sink_source * roles) {
         if (active || paused || !stats.budget_bytes || !arena || !stride) { return -1; }
-        return reserve_slot(layer_id, expert, roles, nullptr, true);
+        return reserve_slot(layer_id, expert, roles, nullptr, reserve_mode::protect_unique,
+            nullptr, /*fresh=*/false, /*backups_ready=*/false, /*cold=*/false, /*promote_cold=*/true);
     }
     int reserve_slot(int32_t layer_id, int32_t expert, const ssd_cpu_sink_source * roles,
-            const std::vector<uint8_t> * keep, bool empty_only, prefetch_prior * prior = nullptr, bool fresh = false) {
+            const std::vector<uint8_t> * keep, reserve_mode mode, prefetch_prior * prior = nullptr,
+            bool fresh = false, bool backups_ready = false, bool cold = false, bool promote_cold = false) {
         const auto found = std::find_if(layers.begin(), layers.end(), [&](const layer & l) { return l.id == layer_id; });
-        if (found == layers.end() || !found->count) { return -1; }
+        if (found == layers.end() || !found->count || !found->stride) { return -1; }
+        for (int role = 0; role < 3; ++role) {
+            if (roles[role].nbytes > found->role_bytes[role]) { return -1; }
+        }
         const size_t layer_index = size_t(found - layers.begin());
         source_key keys[3];
         for (int role = 0; role < 3; ++role) { keys[role] = key(roles[role]); }
-        // an empty slot, else a backup (even of an expert `keep` names: the tier serves that one), else the coldest,
-        // else (fresh) one without pages: a resident slot costs no memory and no page-in inside the read-ahead's window
-        if (empty_only) { backup_slots.assign(found->count, 0); } else { find_backups(*found, layer_index); }
+        // an empty slot, else a backup (even of an expert `keep` names: the tier serves that one), else the coldest
+        // (when mode == any), else (fresh) one without pages: a resident slot costs no memory and no page-in
+        if (!backups_ready) { find_backups(*found, layer_index); }
         int victim = -1, victim_rank = 4;
         for (size_t i = found->begin; i < found->begin + found->count; ++i) {
-            const auto & e = entries[i];
+            auto & e = entries[i];
             if (!e.enabled) { continue; }
             if ((e.valid || e.reserved || e.inflight) && e.layer_index == layer_index && e.id == expert &&
-                    e.source[0] == keys[0] && e.source[1] == keys[1] && e.source[2] == keys[2]) { return -2; }
+                    e.source[0] == keys[0] && e.source[1] == keys[1] && e.source[2] == keys[2]) {
+                // An expert admitted cold during warmup before preload() ran still belongs to the
+                // preload baseline set; give it its monotonic preload touch so it is not evicted first.
+                if (promote_cold && e.valid && e.last_touch == 0) {
+                    e.last_touch = ++clock;
+                }
+                return -2;
+            }
             if ((!e.resident && !fresh) || e.reserved || e.inflight || e.leases || e.protected_now || e.lent) { continue; }
             const bool backup = backup_slots[i - found->begin] != 0;
-            if (e.valid && !backup && (empty_only || (keep && e.id >= 0 && size_t(e.id) < keep->size() && (*keep)[size_t(e.id)]))) {
+            if (e.valid && !backup && (mode != reserve_mode::any ||
+                    (keep && e.id >= 0 && size_t(e.id) < keep->size() && (*keep)[size_t(e.id)]))) {
                 continue;
             }
             const int rank = !e.resident ? 3 : !e.valid ? 0 : backup ? 1 : 2;
@@ -1949,8 +2062,11 @@ struct expert_cache {
         if (victim < 0) { return -1; }
         auto & e = entries[size_t(victim)];
         take_victim(size_t(victim), prior);
+        if (size_t(victim) >= found->begin && size_t(victim) - found->begin < backup_slots.size()) {
+            backup_slots[size_t(victim) - found->begin] = 0;
+        }
         e.id = expert; e.layer_index = layer_index; e.inflight = true; e.prefetched = false;
-        e.generation = generation; e.last_touch = ++clock;
+        e.generation = generation; e.last_touch = cold ? 0 : ++clock;
         for (int role = 0; role < 3; ++role) { e.source[role] = keys[role]; }
         return victim;
     }
@@ -2093,8 +2209,10 @@ struct expert_cache {
         }
     }
     // prefetched: a decode prefetch's entry, which its statistics follow until a run takes it (a grouped prefill's
-    // read-ahead publishes an ordinary entry).
-    void prefetch_done(int index, uint64_t reserved_generation, bool ok, bool prefetched = true) {
+    // read-ahead or demand admission publishes an ordinary entry). When `admitted` is provided on a direct cache-fill
+    // read, updates admitted_bytes and the pass's cache_admitted counters alongside valid_bytes.
+    void prefetch_done(int index, uint64_t reserved_generation, bool ok, bool prefetched = true,
+            ssd_cpu_sink_stats * admitted = nullptr, bool cold = false) {
         if (index < 0 || size_t(index) >= entries.size() || reserved_generation != generation) { return; }
         auto & e = entries[size_t(index)];
         if (!e.inflight || e.generation != reserved_generation) { return; }
@@ -2104,8 +2222,14 @@ struct expert_cache {
             return;
         }
         if (ok && e.enabled && e.resident) {
-            e.valid = true; e.prefetched = prefetched; e.last_touch = ++clock;
-            stats.valid_bytes += slot_bytes(size_t(index));
+            const uint64_t bytes = slot_bytes(size_t(index));
+            e.valid = true; e.prefetched = prefetched; e.last_touch = cold ? 0 : ++clock;
+            stats.valid_bytes += bytes;
+            if (admitted) {
+                stats.admitted_bytes += bytes;
+                ++admitted->cache_admitted;
+                admitted->cache_admitted_bytes += bytes;
+            }
         } else {
             e.id = -1;
         }
@@ -2147,6 +2271,141 @@ struct expert_cache {
                 break;
             }
         }
+    }
+    // Admit grouped-prefill SSD misses through the shared reservation and first-touch lifecycle
+    // (reserve_slot with protect_unique, fit_fresh_slots + take_fresh, commit_slots + paged_in).
+    // Protects unique valid entries and refuses fresh slots on shortage. Returns the cache
+    // generation that callers pass to commit_prefill_admit() / prefetch_done().
+    // When `out_ticket` is provided, fresh slots commit virtual memory here without synchronous
+    // zero-page touching on the sink thread; the caller keeps `*out_ticket` open until the layer's
+    // SSD reads / ring copies fault those pages in and publish them via commit_prefill_admit().
+    uint64_t prepare_prefill_admit(std::vector<expert_request> & requests, int32_t layer_id, size_t max_requests,
+            ssd_cpu_sink_stats & current, allocation_ticket * out_ticket = nullptr) {
+        if (!prefill_admit || !prefill_read || !keep_across_requests || !gives_room_back() || elastic || paused ||
+                !stats.budget_bytes || layers.empty() || requests.empty()) {
+            return generation;
+        }
+        if ((!stride || entries.empty()) && !ensure_prefill_geometry(max_requests, layer_id)) { return generation; }
+        const auto found = std::find_if(layers.begin(), layers.end(),
+            [&](const layer & l) { return l.id == layer_id; });
+        if (found == layers.end() || !found->count || found->homed || !found->stride) { return generation; }
+
+        // Order CPU-lane misses before GPU-streamed SSD transients so scarce spare slots serve
+        // zero-copy CPU direct fills first without displacing GPU ring buffers. Compute VRAM backup
+        // membership once per layer rather than once per miss, and admit with cold last_touch=0 so
+        // one-off prefill misses evict before preloaded or decode-hit entries under later pressure.
+        const size_t layer_index = size_t(found - layers.begin());
+        if (arena) { find_backups(*found, layer_index); }
+        else { backup_slots.assign(found->count, 0); }
+
+        std::vector<size_t> candidates;
+        candidates.reserve(requests.size());
+        for (int pass = 0; pass < 2; ++pass) {
+            const bool want_gpu = (pass == 1);
+            for (size_t ri = 0; ri < requests.size(); ++ri) {
+                const auto & r = requests[ri];
+                if (r.vram_slot >= 0 || r.cache_hit >= 0 || r.cache_admit >= 0 || r.id < 0) { continue; }
+                if (r.vram_ssd_transient != want_gpu) { continue; }
+                bool fits_roles = true;
+                for (int role = 0; role < 3; ++role) {
+                    if (r.role[role].nbytes > found->role_bytes[role]) { fits_roles = false; break; }
+                }
+                if (fits_roles) { candidates.push_back(ri); }
+            }
+        }
+
+        std::vector<size_t> remaining;
+        remaining.reserve(candidates.size());
+        for (const size_t ri : candidates) {
+            auto & r = requests[ri];
+            if (arena) {
+                const int slot = reserve_slot(layer_id, r.id, r.role, nullptr,
+                    reserve_mode::protect_unique, nullptr, /*fresh=*/false, /*backups_ready=*/true, /*cold=*/true);
+                if (slot >= 0) { r.cache_admit = slot; continue; }
+                if (slot == -2) { continue; }
+            }
+            remaining.push_back(ri);
+        }
+
+        size_t avail_fresh = 0;
+        // Skip fresh uncommitted (!resident) page commits during prefill on layers temporarily
+        // evicted from GPU homes (homed -> !homed): hold_expert_layers() re-homes them at the end
+        // of prefill and discards those pages immediately via arena_discard(). Already-resident
+        // spare slots above still admit at zero commit/discard cost, and decode clears
+        // homed_evicted if the layer remains unhomed past prefill.
+        if (!remaining.empty() && !found->homed_evicted) {
+            const bool has_fresh = std::any_of(
+                entries.begin() + std::ptrdiff_t(found->begin),
+                entries.begin() + std::ptrdiff_t(found->begin + found->count),
+                [](const entry & e) {
+                    return e.enabled && !e.resident && !e.reserved && !e.inflight && !e.leases && !e.protected_now && !e.lent;
+                });
+            if (has_fresh) {
+                avail_fresh = fit_fresh_slots(remaining.size(), found->slot_touch, /*keep_cushion=*/true);
+            }
+        }
+        if (avail_fresh > 0) {
+            struct fresh_reservation { size_t request; int slot; prefetch_prior prior; };
+            std::vector<fresh_reservation> reserved;
+            reserved.reserve(avail_fresh);
+            const uint64_t reserved_gen = generation;
+            for (const size_t ri : remaining) {
+                if (reserved.size() >= avail_fresh) { break; }
+                auto & r = requests[ri];
+                prefetch_prior prior;
+                const int slot = reserve_slot(layer_id, r.id, r.role, nullptr,
+                    reserve_mode::protect_unique, &prior, /*fresh=*/true, /*backups_ready=*/true, /*cold=*/true);
+                if (slot == -2) { continue; }
+                if (slot < 0) { break; }
+                if (entries[size_t(slot)].resident) {
+                    prefetch_issued(prior);
+                    r.cache_admit = slot;
+                    continue;
+                }
+                reserved.push_back({ ri, slot, prior });
+            }
+            if (!reserved.empty()) {
+                auto ticket = take_fresh(reserved.size(), found->slot_touch);
+                if (!ticket) {
+                    for (const auto & item : reserved) { prefetch_restore(item.slot, reserved_gen, item.prior); }
+                } else {
+                    size_t committed = 0;
+                    for (const auto & item : reserved) {
+                        auto & r = requests[item.request];
+                        if (out_ticket) {
+                            if (commit_slots(size_t(item.slot), 1)) {
+                                prefetch_issued(item.prior);
+                                r.cache_admit = item.slot;
+                                ++committed;
+                            } else {
+                                prefetch_restore(item.slot, reserved_gen, item.prior);
+                            }
+                        } else if (page_in(size_t(item.slot))) {
+                            prefetch_issued(item.prior);
+                            paged_in(item.slot, reserved_gen,
+                                r.vram_ssd_transient ? nullptr : &current.cache_new_slot_bytes);
+                            r.cache_admit = item.slot;
+                            ++committed;
+                        } else {
+                            prefetch_restore(item.slot, reserved_gen, item.prior);
+                        }
+                    }
+                    if (committed > 0) {
+                        if (out_ticket) { *out_ticket = std::move(ticket); }
+                        else { ticket.commit(); }
+                    }
+                }
+            }
+        }
+        return generation;
+    }
+    void commit_prefill_admit(int slot, uint64_t reserved_gen, bool ok, bool count_new_bytes,
+            ssd_cpu_sink_stats * stats_out) {
+        if (slot < 0) { return; }
+        if (ok && reserved_gen == generation && size_t(slot) < entries.size() && !entries[size_t(slot)].resident) {
+            paged_in(slot, reserved_gen, count_new_bytes && stats_out ? &stats_out->cache_new_slot_bytes : nullptr);
+        }
+        prefetch_done(slot, reserved_gen, ok, false, ok ? stats_out : nullptr, /*cold=*/true);
     }
     void release_prefill_leases(std::vector<expert_request> & requests) {
         for (auto & request : requests) {

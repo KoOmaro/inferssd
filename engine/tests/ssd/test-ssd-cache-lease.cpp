@@ -38,7 +38,8 @@ int main() {
     e.protected_now = true; cache.release_lease(0); require(!e.protected_now && !e.leases && e.valid);
     {
         // A read-ahead slot comes from an entry its pass is not likely to use (keep), the older one first otherwise;
-        // a load-time preload takes only an empty slot, and none while decode runs.
+        // a load-time preload takes only an empty or redundant VRAM-backup slot (never a unique entry), and none while
+        // decode runs.
         sink_cache c(configuration); sink_cache::layer l; l.id = 1; l.count = 2;
         c.layers.push_back(l); c.entries.resize(2); lay_out(c, 12288, 4096); c.stats.budget_bytes = 1; c.prefill_read = true;
         std::vector<char> arena(2 * c.stride); c.arena = arena.data();
@@ -521,6 +522,283 @@ int main() {
         c.layers[0].count_step = 2;
         c.age_steps = 32; // +30 tokens -> < 1.0
         require(c.score(0, 7).second < 1.0);
+    }
+    {
+        // Shared grouped-prefill admission lifecycle (reserve_mode::protect_unique + prefetch_done):
+        // - duplicate suppression compares all three source_keys (same expert with a different role offset is admitted);
+        // - takes resident empty first, then redundant VRAM backup (tier_held), never evicting unique valid entries;
+        // - direct publish updates cache_admitted stats, copy publish updates valid_bytes only, cancel clears inflight.
+        ssd::host::expert_cache_options opt = configuration;
+        opt.cache_allocation = "uniform";
+        opt.cache_keep = true;
+        opt.cache_prefill_read = true;
+        opt.cache_prefill_admit = true;
+        opt.cache_partial_reclaim = true;
+        sink_cache c(opt);
+        sink_cache::layer l; l.id = 1; l.count = 3;
+        c.layers.push_back(l);
+        c.entries.resize(3);
+        lay_out(c, 12288, 4096);
+        c.stats.budget_bytes = 3 * c.stride;
+        std::vector<char> arena(3 * c.stride);
+        c.arena = arena.data();
+        for (size_t i = 0; i < 3; ++i) {
+            c.entries[i].enabled = true;
+            c.entries[i].resident = true;
+            c.entries[i].layer_index = 0;
+        }
+        // Slot 0: unique valid expert 5 with source A; Slot 1: VRAM-backed valid expert 6; Slot 2: resident empty.
+        sink_request src_a; src_a.id = 5;
+        sink_request src_b; src_b.id = 5;
+        for (int role = 0; role < 3; ++role) {
+            src_a.role[role] = { fd, uint64_t(role) * 4096, 4096 };
+            src_b.role[role] = { fd, uint64_t(role == 2 ? 12 : role) * 4096, 4096 };
+            c.entries[0].source[role] = sink_cache::key(src_a.role[role]);
+            c.entries[1].source[role] = sink_cache::key({ fd, uint64_t(20 + role) * 4096, 4096 });
+        }
+        c.entries[0].id = 5; c.entries[0].valid = true; c.entries[0].last_touch = 1;
+        c.entries[1].id = 6; c.entries[1].valid = true; c.entries[1].last_touch = 2;
+        c.stats.valid_bytes = 2 * c.stride;
+        c.tier_held = [](void *, int32_t layer, const int32_t * experts, int count, uint8_t * held) {
+            for (int i = 0; i < count; ++i) { held[i] = layer == 1 && experts[i] == 6; }
+        };
+
+        sink_request req_new; req_new.id = 7;
+        sink_request req_overflow; req_overflow.id = 8;
+        for (int role = 0; role < 3; ++role) {
+            req_new.role[role] = { fd, uint64_t(30 + role) * 4096, 4096 };
+            req_overflow.role[role] = { fd, uint64_t(40 + role) * 4096, 4096 };
+        }
+        // Order: exact duplicate of slot 0 (suppressed), same id=5 with different role-2 offset (takes empty slot 2),
+        // expert 7 (takes VRAM backup slot 1), expert 8 (unique slot 0 protected -> not admitted).
+        std::vector<sink_request> reqs = { src_a, src_b, req_new, req_overflow };
+        ssd_cpu_sink_stats cur = {};
+        const uint64_t gen = c.prepare_prefill_admit(reqs, 1, 4, cur);
+        require(reqs[0].cache_admit == -1);
+        require(reqs[1].cache_admit == 2 && c.entries[2].inflight && c.entries[2].id == 5);
+        require(reqs[2].cache_admit == 1 && c.entries[1].inflight && c.entries[1].id == 7);
+        require(reqs[3].cache_admit == -1 && c.entries[0].valid && c.entries[0].id == 5 && !c.entries[0].inflight);
+
+        // Direct publish on slot 2 updates valid_bytes + admitted stats; cancel on slot 1 clears inflight.
+        c.prefetch_done(reqs[1].cache_admit, gen, true, false, &cur);
+        require(!c.entries[2].inflight && c.entries[2].valid && !c.entries[2].prefetched &&
+                cur.cache_admitted == 1 && cur.cache_admitted_bytes == c.stride &&
+                c.stats.admitted_bytes == c.stride && c.stats.valid_bytes == 2 * c.stride);
+        c.prefetch_done(reqs[2].cache_admit, gen, false, false);
+        require(!c.entries[1].inflight && !c.entries[1].valid && c.entries[1].id == -1 &&
+                c.stats.valid_bytes == 2 * c.stride);
+
+        // Streamed-copy publish on slot 1 updates valid_bytes without incrementing direct cache_admitted.
+        std::vector<sink_request> reqs2 = { req_overflow };
+        const uint64_t gen2 = c.prepare_prefill_admit(reqs2, 1, 4, cur);
+        require(reqs2[0].cache_admit == 1);
+        c.commit_prefill_admit(reqs2[0].cache_admit, gen2, true, false, nullptr);
+        require(!c.entries[1].inflight && c.entries[1].valid && c.entries[1].id == 8 &&
+                c.entries[1].last_touch == 0 && cur.cache_admitted == 1 && c.stats.valid_bytes == 3 * c.stride);
+        // Cold prefill-admitted entry (last_touch=0) sorts colder than preloaded unique slot 0 (last_touch=1).
+        require(c.colder(1, 0) && !c.colder(0, 1));
+        // If preload_reserve later covers a cold warmup-admitted expert, it promotes its last_touch
+        // into the monotonic preload order while returning -2 (already cached).
+        require(c.preload_reserve(1, 8, req_overflow.role) == -2 && c.entries[1].last_touch > 0);
+        // When VRAM holds expert 5 (slots 0 and 2), preload_reserve reclaims redundant VRAM backup
+        // slots for unique experts instead of leaving duplicate VRAM copies in RAM, while never evicting
+        // unique non-backup slot 1 (expert 8).
+        c.tier_held = [](void *, int32_t layer, const int32_t * experts, int count, uint8_t * held) {
+            for (int i = 0; i < count; ++i) { held[i] = layer == 1 && experts[i] == 5; }
+        };
+        sink_request preload_unique; preload_unique.id = 12;
+        for (int role = 0; role < 3; ++role) { preload_unique.role[role] = { fd, uint64_t(48 + role) * 4096, 4096 }; }
+        const int reclaimed = c.preload_reserve(1, 12, preload_unique.role);
+        require((reclaimed == 0 || reclaimed == 2) && c.entries[size_t(reclaimed)].inflight &&
+                c.entries[1].valid && c.entries[1].id == 8);
+        c.prefetch_done(reclaimed, c.generation, true, false);
+        const int reclaimed2 = c.preload_reserve(1, 13, req_new.role);
+        require((reclaimed2 == 0 || reclaimed2 == 2) && reclaimed2 != reclaimed && c.entries[1].valid && c.entries[1].id == 8);
+        c.prefetch_done(reclaimed2, c.generation, true, false);
+        // Once all backups are replaced with unique entries, preload_reserve stops without evicting uniques.
+        require(c.preload_reserve(1, 14, src_b.role) == -1 && c.entries[1].valid && c.entries[1].id == 8);
+        c.tier_held = nullptr;
+        c.arena = nullptr;
+    }
+    {
+        // prepare_prefill_admit() must query tier_held at most once per layer, prioritize CPU-lane misses
+        // ahead of GPU-streamed transients when spare slots are scarce, and publish cold last_touch=0 so
+        // later shrink_to evicts one-off prefill admissions before preloaded unique entries.
+        ssd::host::expert_cache_options opt = configuration;
+        opt.cache_allocation = "uniform";
+        opt.cache_keep = true;
+        opt.cache_prefill_read = true;
+        opt.cache_prefill_admit = true;
+        opt.cache_partial_reclaim = true;
+        sink_cache c(opt);
+        sink_cache::layer l; l.id = 1; l.count = 3;
+        c.layers.push_back(l);
+        c.entries.resize(3);
+        lay_out(c, 3 * c.page_size, c.page_size);
+        c.stats.budget_bytes = 3 * c.stride;
+        require(!c.map_arena());
+        require(c.commit_slots(0, 3));
+        for (size_t i = 0; i < 3; ++i) {
+            c.entries[i].enabled = true;
+            c.entries[i].resident = true;
+            c.entries[i].layer_index = 0;
+        }
+        c.stats.enabled_bytes = c.stats.committed_bytes = 3 * c.stride;
+        // Slots 0 and 1 hold preloaded unique experts (last_touch >= 1); slot 2 is the single empty slot.
+        c.entries[0].id = 10; c.entries[0].valid = true; c.entries[0].last_touch = 1;
+        c.entries[1].id = 11; c.entries[1].valid = true; c.entries[1].last_touch = 2;
+        for (int role = 0; role < 3; ++role) {
+            c.entries[0].source[role] = sink_cache::key({ fd, uint64_t(role) * c.page_size, c.page_size });
+            c.entries[1].source[role] = sink_cache::key({ fd, uint64_t(4 + role) * c.page_size, c.page_size });
+        }
+        c.stats.valid_bytes = 2 * c.stride;
+        int tier_held_calls = 0;
+        c.tier_held_arg = &tier_held_calls;
+        c.tier_held = [](void * arg, int32_t, const int32_t *, int count, uint8_t * held) {
+            ++(*static_cast<int *>(arg));
+            std::fill(held, held + count, uint8_t(0));
+        };
+        sink_request gpu_miss; gpu_miss.id = 20; gpu_miss.vram_ssd_transient = true;
+        sink_request cpu_miss; cpu_miss.id = 21; cpu_miss.vram_ssd_transient = false;
+        for (int role = 0; role < 3; ++role) {
+            gpu_miss.role[role] = { fd, uint64_t(8 + role) * c.page_size, c.page_size };
+            cpu_miss.role[role] = { fd, uint64_t(12 + role) * c.page_size, c.page_size };
+        }
+        // GPU-streamed transient appears before CPU miss, yet the sole spare slot must go to the CPU miss.
+        std::vector<sink_request> reqs = { gpu_miss, cpu_miss };
+        ssd_cpu_sink_stats cur = {};
+        const uint64_t gen = c.prepare_prefill_admit(reqs, 1, 2, cur);
+        require(tier_held_calls == 1);
+        require(reqs[0].cache_admit == -1 && reqs[1].cache_admit == 2);
+        c.commit_prefill_admit(reqs[1].cache_admit, gen, true, true, &cur);
+        require(c.entries[2].valid && c.entries[2].id == 21 && c.entries[2].last_touch == 0);
+        // Shrinking from 3 -> 2 slots must discard the cold prefill admission (slot 2) before preloaded slots 0 & 1.
+        require(c.shrink_to(2, false, "test_cold_prefill", true) == 2);
+        require(c.entries[0].enabled && c.entries[0].valid && c.entries[1].enabled && c.entries[1].valid && !c.entries[2].enabled);
+        c.tier_held = nullptr;
+        c.tier_held_arg = nullptr;
+        c.release();
+    }
+    {
+        // A layer temporarily evicted from GPU homes (homed -> !homed) must not commit fresh
+        // uncommitted (!resident) OS pages during prefill, avoiding commit-and-discard churn when
+        // hold_expert_layers() re-homes it right after prefill. Once decode observes the layer
+        // still unhomed, fresh prefill admission resumes normally.
+        ssd::host::expert_cache_options opt = configuration;
+        opt.cache_allocation = "uniform";
+        opt.cache_keep = true;
+        opt.cache_prefill_read = true;
+        opt.cache_prefill_admit = true;
+        opt.cache_partial_reclaim = true;
+        sink_cache c(opt);
+        for (int lid = 0; lid < 2; ++lid) {
+            sink_cache::layer l; l.id = lid; l.begin = size_t(lid * 2); l.count = 2;
+            c.layers.push_back(l);
+        }
+        c.entries.resize(4);
+        lay_out(c, 3 * c.page_size, c.page_size);
+        c.stats.budget_bytes = sink_cache::auto_budget;
+        c.epoch = 1;
+        require(!c.map_arena());
+        // Initially layer 0 is GPU-homed and layer 1 holds 2 resident preloaded slots.
+        const int32_t homed0[1] = { 0 };
+        c.set_homed_layers(homed0, 1);
+        require(c.layers[0].homed && !c.layers[0].homed_evicted);
+        require(c.commit_slots(2, 2));
+        for (size_t i = 2; i < 4; ++i) {
+            c.entries[i].enabled = true;
+            c.entries[i].resident = true;
+            c.entries[i].valid = true;
+            c.entries[i].id = int32_t(i);
+            c.entries[i].layer_index = 1;
+            c.entries[i].last_touch = 1;
+        }
+        c.stats.enabled_bytes = c.stats.committed_bytes = c.stats.valid_bytes = 2 * c.stride;
+        // Temporarily evict layer 0 from GPU homes during prefill: layer 0 gets an uncommitted slot.
+        c.set_homed_layers(nullptr, 0);
+        require(!c.layers[0].homed && c.layers[0].homed_evicted);
+        require(c.entries[0].enabled && !c.entries[0].resident);
+        const uint64_t released_before = c.stats.released_bytes;
+        sink_request miss0; miss0.id = 30;
+        for (int role = 0; role < 3; ++role) {
+            miss0.role[role] = { fd, uint64_t(16 + role) * c.page_size, c.page_size };
+        }
+        std::vector<sink_request> reqs = { miss0 };
+        ssd_cpu_sink_stats cur = {};
+        (void) c.prepare_prefill_admit(reqs, 0, 2, cur);
+        require(reqs[0].cache_admit == -1 && !c.entries[0].resident);
+        // Re-homing layer 0 right after prefill discards zero extra bytes and clears homed_evicted.
+        c.set_homed_layers(homed0, 1);
+        require(c.layers[0].homed && !c.layers[0].homed_evicted);
+        require(c.stats.released_bytes == released_before);
+        // If layer 0 is evicted and stays unhomed into decode, decode clears homed_evicted so later
+        // prefills can commit fresh slots on it normally.
+        c.set_homed_layers(nullptr, 0);
+        require(!c.layers[0].homed && c.layers[0].homed_evicted);
+        c.begin(1, 0, true);
+        require(!c.layers[0].homed && !c.layers[0].homed_evicted);
+        c.begin(0, 0, false);
+        std::vector<sink_request> reqs2 = { miss0 };
+        const uint64_t gen2 = c.prepare_prefill_admit(reqs2, 0, 2, cur);
+        require(reqs2[0].cache_admit >= 0 && c.entries[size_t(reqs2[0].cache_admit)].resident);
+        c.commit_prefill_admit(reqs2[0].cache_admit, gen2, true, true, &cur);
+        require(c.entries[size_t(reqs2[0].cache_admit)].valid);
+        c.release();
+    }
+    {
+        // Guard-reclaim empty-slot shedding with a VRAM tier (shrink_to) must balance discards across
+        // layers via water-filling instead of draining layer 0 to exhaustion before preload/prefill.
+        ssd::host::expert_cache_options opt = configuration;
+        opt.cache_allocation = "uniform";
+        opt.cache_keep = true;
+        opt.cache_partial_reclaim = true;
+        sink_cache c(opt);
+        for (int lid = 0; lid < 4; ++lid) {
+            sink_cache::layer l; l.id = lid; l.begin = size_t(lid * 4); l.count = 4;
+            c.layers.push_back(l);
+        }
+        c.entries.resize(16);
+        lay_out(c, 3 * c.page_size, c.page_size);
+        c.stats.budget_bytes = 16 * c.stride;
+        require(!c.map_arena());
+        require(c.commit_slots(0, 16));
+        for (size_t i = 0; i < 16; ++i) {
+            c.entries[i].layer_index = i / 4;
+            c.entries[i].enabled = true;
+            c.entries[i].resident = true;
+        }
+        c.stats.enabled_bytes = c.stats.committed_bytes = 16 * c.stride;
+        c.tier_held = [](void *, int32_t, const int32_t *, int count, uint8_t * held) {
+            std::fill(held, held + count, uint8_t(0));
+        };
+        // Shed 4 of 16 empty resident slots: must remove 1 slot per layer (leaving 3 per layer),
+        // never 4 from layer 0.
+        require(c.shrink_to(12, true, "prefill_headroom", false) == 12);
+        for (size_t li = 0; li < 4; ++li) {
+            size_t en = 0;
+            for (size_t i = c.layers[li].begin; i < c.layers[li].begin + c.layers[li].count; ++i) {
+                en += c.entries[i].enabled ? 1 : 0;
+            }
+            require(en == 3);
+        }
+        c.tier_held = nullptr;
+        c.release();
+    }
+    {
+        // Regrowth cushion: empty caches (before == 0, e.g. after all-homed eviction) require only one slot
+        // of cushion so they can bootstrap; populated caches also retain OS-level working-set headroom.
+        const uint64_t os_headroom = ssd::platform::arena_regrow_headroom_bytes();
+#if defined(_WIN32)
+        require(os_headroom == (256ull << 20));
+#else
+        require(os_headroom == 0);
+#endif
+        sink_cache c(configuration);
+        c.slot_cost_bytes = 10ull << 20;
+        require(c.regrow_cushion_bytes(0) == c.slot_cost_bytes);
+        require(c.regrow_cushion_bytes(1) == std::max<uint64_t>(c.slot_cost_bytes, os_headroom));
+        c.slot_cost_bytes = 512ull << 20;
+        require(c.regrow_cushion_bytes(1) == c.slot_cost_bytes);
     }
     ssd::platform::close_fd(fd); test_resources::remove_file(path); std::printf("CACHE_LEASE_PASS assertions=%d\n",checks); return 0;
 } catch (const std::exception & e) { std::fprintf(stderr,"CACHE_LEASE_FAIL: %s\n",e.what()); return 1; } }
