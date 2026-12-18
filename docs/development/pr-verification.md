@@ -88,7 +88,9 @@ python3 scripts/dev/verify-local.py \
 ```
 
 - Pass `--mode e2e` (or omit `--base-build`) to run only Phase 2 against `--candidate-build` while iterating, or
-  `--mode compare` to run only Phase 1 A/B comparison.
+  `--mode compare` to run only Phase 1 A/B comparison. `--only-e2e-scenario NAME` (repeatable) runs only the named
+  Phase 2 scenarios on that one server; the summary marks such a run as a focused retry, and it does not replace
+  the full run.
 - Pass `--base-framework` / `--candidate-framework` when framework code changed (or `--base-engine` /
   `--candidate-engine` / `--base-resources` / `--candidate-resources` to override per-side source trees or engine
   descriptors; otherwise each side infers its own source tree from `CMakeCache.txt` or its framework tree).
@@ -107,12 +109,13 @@ fast and low-noise:
 | `numeric` (reproducible) | Routes experts to CPU (`vram.budget=0`), disables prefetch/lookahead/engram prefetch and prompt cache, pins `--batch 512 --ubatch 512`, draft length (`speculative.n_min=3, speculative.n_max=3`), and shared `--context` (`4096` for `512`, auto-scaled for longer custom `--prompt-tier` or overridden via `--numeric-context`). Compares token IDs and top-5 logprobs bitwise, plus expert routes and demanded bytes. |
 | `default` | Runs user defaults on the same device. Records TTFT, prompt/decode times, `demand_bytes`, `read_bytes`, `read_requests`, `cache_hits`/`misses`, `vram_hits`, per-layer `wall_us`/`wait_io_us`/`compute_us` split by `prefill`/`decode`, `launch_equal`/`launch_diff`, and `cold_page_cache`. `--both-orders` repeats in `candidate -> base` order. |
 
-### Phase 2: Candidate single-server E2E real-trace & long-turn checks (`-np 1`)
+### Phase 2: Candidate single-server E2E checks (`-np 1`)
 
 Starts one owned candidate server (with an isolated run-local prompt cache and the launcher's default maximum context
-for the model and device, optionally overridden via `--e2e-context`) and always runs all four core real-trace scenarios
-from [scripts/dev/traces/](../../scripts/dev/traces/README.md) across Linux, macOS, and Windows with no hand-written default E2E
-prompts (exact rendered token counts depend on the model tokenizer and chat template):
+for the model and device, optionally overridden via `--e2e-context`) and always runs, across Linux, macOS, and
+Windows, four scenarios that replay the real client traces in [scripts/dev/traces/](../../scripts/dev/traces/README.md)
+and one Chat Completions tool round trip. Exact rendered token counts depend on the model tokenizer and chat
+template.
 
 | Scenario | What it verifies |
 | --- | --- |
@@ -120,8 +123,9 @@ prompts (exact rendered token counts depend on the model tokenizer and chat temp
 | `codex_cli_trace` | Replays [codex-cli-multiturn.json](../../scripts/dev/traces/codex-cli-multiturn.json) (`turn1_initial` ~14K tok, `turn2_tool_result` ~15K tok, and `turn3_output_schema` ~14K tok) on `/v1/responses` with real Codex CLI headers, 8 function/namespace tools, multi-turn `exec_command` `function_call`/`function_call_output` asserting prefix-cache reuse (`>80%` of turn 1) on turn 2, and a real `codex exec --output-schema` `text.format` `json_schema` turn verifying `response.created` ID binding and streamed `output_text` delta reconstruction against the completed JSON with regex escapes (`\d`, `\s`). |
 | `concurrent_cancel_and_cache` | Runs both real traces concurrently: aborts an active Claude Code `turn1_initial` (`/v1/messages`) stream mid-generation while Codex CLI `turn2_tool_result` (`/v1/responses`) is queued, verifies clean slot release and distinct stream ID/token accounting for Codex, then replays Claude Code `turn2_tool_result` to confirm its prefix cache survived cancellation and protocol switching. |
 | `long_prompt` | Replays Claude Code `turn3_long` (~60K–66K total tokens / ~44K–50K uncached over `turn2`, crossing 8K KV growth, 16K Metal 2 GiB, ~23K Vulkan 1 GiB, and 32,768 KV/CUDA/Vulkan/Metal boundaries), reads actual server `n_ctx` from `/props` (failing explicitly with actual `n_ctx` and required tokens if a small-memory device cannot fit the turn), and asserts `total_input - cached > 32,768` uncached prefill tokens. Post-session verification also fails if `ssd.prefill.graph` shows any multi-token `ubatch<=1` fallback. |
+| `chat_completions` | Finds the served model alias in `/v1/models` and streams one schema-forced tool call. Checks the first fragment's ID, type and name, the reconstructed arguments, `finish_reason` of `tool_calls`, usage and `[DONE]`. Replays the call with separate reasoning, if present, and the tool result. Both turns use the same tool settings because templates can render them before the user message. The trailing generation prompt can change, but `cached_tokens` must exceed 80% of the first prompt's token count. The reply's wording is unrestricted. |
 | `mtp_multiturn` (`--mtp` / `--draft-model`) | Two consecutive default-adaptive-draft turns verifying non-zero speculative drafting (`timings.draft_n > 0`, valid `draft_n_accepted`), drafter KV cleanup, and zero aborts. |
-| `vision_prefix` (`--mmproj`) | Embedded 16×16 PNG multimodal turn plus text follow-up turn. |
+| `vision_prefix` (`--mmproj`) | Asks one question about a 224×224 PNG that is red, red again, then blue, and continues the blue turn with text. The repeated request must reuse `>80%` of the image turn, the blue image must count fewer cached tokens than it, and the follow-up must reuse `>80%` of the turn it continues. What the model says of the images is not checked. |
 
 Each Phase 1 side is one run of the [benchmark tool](../../scripts/bench/README.md)'s measurement; run the tool
 itself to record a build's `512` and `4096` figures with the published protocol.

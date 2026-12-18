@@ -22,7 +22,123 @@ verify_local = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(verify_local)
 
 
+def tool_chunks():
+    def chunk(delta, finish=None):
+        return {"id": "stream-1", "model": "local",
+                "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+
+    return [chunk({"role": "assistant", "content": None}),
+            chunk({"reasoning_content": "plan"}),
+            chunk({"tool_calls": [{"id": "generated", "index": 0, "type": "function",
+                                   "function": {"name": "lookup", "arguments": '{"key":'}}]}),
+            chunk({"tool_calls": [{"index": 0, "function": {"arguments": '"A"}'}}]}),
+            chunk({}, "tool_calls"),
+            {"id": "stream-1", "model": "local", "choices": [],
+             "usage": {"prompt_tokens": 9, "completion_tokens": 5, "total_tokens": 14,
+                       "prompt_tokens_details": {"cached_tokens": 7}}}]
+
+
 class VerifyLocalTests(unittest.TestCase):
+    def test_focused_retry_requires_enabled_scenarios(self):
+        for extra in (["unknown"], ["vision_prefix"], ["mtp_multiturn"],
+                      ["chat_completions", "--mode", "compare"],
+                      ["long_prompt", "--skip-e2e-scenario", "long_prompt"]):
+            with self.subTest(extra=extra), contextlib.redirect_stderr(io.StringIO()) as err, \
+                    self.assertRaises(SystemExit):
+                verify_local.main(["--candidate-build", ".", "--model", "model", "--only-e2e-scenario", *extra])
+            self.assertIn("--only-e2e-scenario requires", err.getvalue())
+
+    def test_tool_stream_rejects_incomplete_mixed_and_miscounted_turns(self):
+        def read(chunks, done=True):
+            return verify_local._read_tool_call([("", c) for c in chunks], done)
+
+        assistant, _ = read(tool_chunks())
+        self.assertEqual(assistant["reasoning_content"], "plan")
+        self.assertEqual(assistant["content"], "")
+        chunks = tool_chunks()
+        chunks[2]["choices"][0]["delta"]["tool_calls"][0]["function"]["name"] = "look"
+        chunks[3]["choices"][0]["delta"]["tool_calls"][0]["function"]["name"] = "up"
+        self.assertEqual(read(chunks)[0], assistant)
+        with self.assertRaises(ValueError):
+            read(tool_chunks(), False)
+        for change in (lambda c: c.pop(4), lambda c: c.pop(),
+                       lambda c: c[4]["choices"][0].update(finish_reason="length"),
+                       lambda c: c[3]["choices"][0]["delta"]["tool_calls"][0].update(index=1),
+                       lambda c: c[3]["choices"][0]["delta"]["tool_calls"][0]["function"].update(arguments='"B"}'),
+                       lambda c: c[5]["usage"]["prompt_tokens_details"].update(cached_tokens=10)):
+            chunks = tool_chunks()
+            change(chunks)
+            with self.subTest(chunks=chunks), self.assertRaises(ValueError):
+                read(chunks)
+
+    def test_tool_stream_does_not_repair_invalid_headers(self):
+        for defect in ("missing type", "late id", "repeated name"):
+            chunks = tool_chunks()
+            first, second = [c["choices"][0]["delta"]["tool_calls"][0] for c in chunks[2:4]]
+            if defect == "missing type":
+                first.pop("type")
+            elif defect == "late id":
+                second["id"] = first.pop("id")
+            else:
+                second["function"]["name"] = "lookup"
+            with self.subTest(defect=defect), self.assertRaises(ValueError):
+                verify_local._read_tool_call([("", c) for c in chunks], True)
+
+    def test_tool_result_turn_must_reuse_more_than_the_floor(self):
+        catalog = {"data": [{"id": "local"}]}
+        cfg = dict(base_url="unused", timeout=1, e2e_output_tokens=8, props={"model_alias": "local"})
+
+        def run(cached, finish="length"):
+            reply = {"choices": [{"message": {"content": ""}, "finish_reason": finish}],
+                     "usage": {"prompt_tokens": 20, "completion_tokens": 3,
+                               "prompt_tokens_details": {"cached_tokens": cached}}}
+            with unittest.mock.patch.object(verify_local, "_http_get_json", return_value=(200, catalog)), \
+                    unittest.mock.patch.object(verify_local, "_http_post_sse_events",
+                                               return_value=([("", c) for c in tool_chunks()], True)) as first, \
+                    unittest.mock.patch.object(verify_local, "_http_post_json", return_value=(200, reply)) as second:
+                result = verify_local._e2e_chat_completions(cfg)
+            sent, replay = first.call_args.args[2], second.call_args.args[2]
+            self.assertEqual([m["role"] for m in sent["messages"]], ["user"])
+            self.assertEqual(replay["messages"][:1], sent["messages"])
+            self.assertEqual([m["role"] for m in replay["messages"][1:]], ["assistant", "tool"])
+            for key in ("tools", "tool_choice", "parallel_tool_calls", "model", "temperature"):
+                self.assertEqual(replay[key], sent[key])
+            return result
+
+        # The first request has 9 prompt tokens: the floor is 7 and reuse must exceed it.
+        self.assertIn("reused 8 tok", run(8)["detail"])
+        self.assertIn("reused 8 tok", run(8, finish="tool_calls")["detail"])
+        with self.assertRaisesRegex(RuntimeError, "reused 7 of the first request's 9 tokens"):
+            run(7)
+        with self.assertRaisesRegex(ValueError, "malformed reply"):
+            run(8, finish=None)
+
+    def test_vision_reads_reuse_from_the_cache_counters(self):
+        catalog = {"models": [{"name": "local", "capabilities": ["multimodal"]}]}
+        cfg = dict(base_url="unused", timeout=1, e2e_output_tokens=8, props={"model_alias": "local"})
+
+        def run(cached):
+            # Whatever the model says of the images, even nothing, the counters decide.
+            replies = [(200, {"choices": [{"message": {"content": ""}}],
+                              "usage": {"prompt_tokens": 100, "prompt_tokens_details": {"cached_tokens": n}}})
+                       for n in cached]
+            with unittest.mock.patch.object(verify_local, "_http_get_json", return_value=(200, catalog)), \
+                    unittest.mock.patch.object(verify_local, "_http_post_json", side_effect=replies):
+                return verify_local._e2e_vision_prefix(cfg)
+
+        # The first image, the same image again, a changed image, then the text follow-up.
+        self.assertEqual(run([5, 99, 5, 99])["changed_image_cached_tokens"], 5)
+        for cached, error in (([5, 0, 0, 0], "same image request was prefilled again"),
+                              ([5, 80, 5, 99], "same image request was prefilled again"),
+                              ([5, 99, 99, 99], "changed image was counted as cached"),
+                              ([5, 99, 5, 0], "follow-up prefilled the image turn again"),
+                              ([5, 99, 5, 80], "follow-up prefilled the image turn again")):
+            with self.subTest(cached=cached), self.assertRaisesRegex(RuntimeError, error):
+                run(cached)
+        catalog["models"][0]["capabilities"] = []
+        with self.assertRaisesRegex(ValueError, "projector missing"):
+            run([5, 99, 5, 99])
+
     def test_traces_verify_sha256_and_e2e_context(self):
         self.assertEqual(set(verify_local.TRACES), {"claude_code", "codex_cli"})
         for key in ("claude_code", "codex_cli"):
@@ -395,7 +511,11 @@ class VerifyLocalTests(unittest.TestCase):
 
             def do_GET(self):
                 if self.path == "/props":
-                    self._send_json(200, {"default_generation_settings": {"n_ctx": state["n_ctx"]}})
+                    self._send_json(200, {"model_alias": "local", "default_generation_settings": {"n_ctx": state["n_ctx"]}})
+                    return
+                if self.path == "/v1/models":
+                    self._send_json(200, {"data": [{"id": "local"}],
+                                          "models": [{"name": "local", "capabilities": ["multimodal"]}]})
                     return
                 self.send_response(404)
                 self.send_header("Content-Length", "0")
@@ -660,17 +780,39 @@ class VerifyLocalTests(unittest.TestCase):
 
                 if self.path == "/v1/chat/completions":
                     msgs = req.get("messages") or []
+                    if msgs[-1]["role"] == "tool":
+                        # The first request counts as reused only when its call came back as it was generated
+                        # and the request is otherwise the one that produced it.
+                        ok = (msgs[-1]["tool_call_id"] == "generated" and msgs[-2]["reasoning_content"] == "plan"
+                              and msgs[-2]["tool_calls"][0]["id"] == "generated" and not req["stream"]
+                              and req.get("tool_choice") == "required" and req.get("parallel_tool_calls") is False)
+                        usage = tool_chunks()[-1]["usage"]
+                        usage["prompt_tokens_details"]["cached_tokens"] = 8 if ok else 0
+                        self._send_json(200, {"model": "local", "usage": usage,
+                                              "choices": [{"message": {"content": "anything"},
+                                                           "finish_reason": "length"}]})
+                        return
+                    if req.get("tool_choice") == "required":
+                        if req.get("parallel_tool_calls") is not False:
+                            return self._send_json(400, {"error": "expected a single tool call"})
+                        self._send_sse_payload(b"".join(f"data: {json.dumps(c)}\n\n".encode()
+                                                       for c in tool_chunks()) + b"data: [DONE]\n\n")
+                        return
+                    cached = 0
                     for m in msgs:
                         if isinstance(m.get("content"), list):
                             if any(part.get("type") == "image_url" for part in m["content"]):
                                 state["seen_vision"] = True
+                                image = m["content"][0]["image_url"]["url"]
+                                cached = 99 if image == state.get("last_image") else 5
+                                state["last_image"] = image
                     timings = {"cache_n": 0, "predicted_n": 8}
                     if state["draft_mode"] == "ok":
                         timings["draft_n"] = 6
                         timings["draft_n_accepted"] = 4
                     resp = {
                         "choices": [{"message": {"role": "assistant", "content": "OK"}, "finish_reason": "stop"}],
-                        "usage": {"prompt_tokens_details": {"cached_tokens": 0}},
+                        "usage": {"prompt_tokens": 100, "prompt_tokens_details": {"cached_tokens": cached}},
                         "timings": timings,
                     }
                     self._send_json(200, resp)
@@ -705,7 +847,7 @@ class VerifyLocalTests(unittest.TestCase):
                 {
                     "claude_code_trace", "codex_cli_trace",
                     "concurrent_cancel_and_cache", "long_prompt",
-                    "mtp_multiturn", "vision_prefix",
+                    "mtp_multiturn", "vision_prefix", "chat_completions",
                 },
             )
             for name, info in scenarios.items():
@@ -728,14 +870,19 @@ class VerifyLocalTests(unittest.TestCase):
             self.assertEqual(scenarios["mtp_multiturn"]["turns"][0]["draft_n"], 6)
             self.assertEqual(scenarios["mtp_multiturn"]["turns"][0]["draft_n_accepted"], 4)
             md = verify_local.format_markdown_summary(e2e=res)
-            self.assertIn("Phase 2: Candidate E2E Real-Trace Checks", md)
+            self.assertIn("Phase 2: Candidate E2E Checks", md)
             self.assertNotIn("tier=", md)
             self.assertIn("`claude_code_trace` | PASS", md)
             self.assertIn("`codex_cli_trace` | PASS", md)
             self.assertIn("`concurrent_cancel_and_cache` | PASS", md)
             self.assertIn("`long_prompt` | PASS", md)
 
-            # Default E2E session (no optional flags) always runs all 4 core scenarios including long_prompt.
+            focused = verify_local._run_e2e_session(dict(cfg, only_scenarios=["chat_completions"]))
+            self.assertEqual(list(focused["scenarios"]), ["chat_completions"])
+            self.assertEqual(focused["scenarios"]["chat_completions"]["status"], "pass")
+            self.assertIn("focused retry", verify_local.format_markdown_summary(e2e=focused))
+
+            # Default E2E session (no optional flags) includes the long prompt.
             state["cc_turn2_calls"] = 0
             state["last_abort_id"] = None
             res_default = verify_local._run_e2e_session(
@@ -743,10 +890,14 @@ class VerifyLocalTests(unittest.TestCase):
             )
             self.assertEqual(
                 set(res_default["scenarios"]),
-                {"claude_code_trace", "codex_cli_trace", "concurrent_cancel_and_cache", "long_prompt"},
+                {"claude_code_trace", "codex_cli_trace", "concurrent_cancel_and_cache", "long_prompt", "chat_completions"},
             )
             for name, info in res_default["scenarios"].items():
                 self.assertEqual(info["status"], "pass", f"default {name} failed: {info}")
+
+            # Limit the protocol-specific failure cases below to their original traces and drafter.
+            cfg["only_scenarios"] = ["claude_code_trace", "codex_cli_trace", "concurrent_cancel_and_cache",
+                                     "long_prompt", "mtp_multiturn"]
 
             # F2 negatives (Anthropic /v1/messages): SSE error, premature EOF, and zero cache_read_input_tokens.
             for sm in ("sse_error", "eof"):
