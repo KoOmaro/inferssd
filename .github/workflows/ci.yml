@@ -79,6 +79,7 @@ jobs:
           python3 scripts/tests/test-public-scan.py
           python3 scripts/tests/test-check-pr-title.py
           python3 scripts/tests/test-triage.py
+          python3 scripts/tests/test-pr-digest.py
           python3 scripts/tests/test-require-release-check.py
           python3 scripts/tests/test-preflight.py
           python3 scripts/tests/test-check-native.py
@@ -145,6 +146,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       native: ${{ steps.detect.outputs.native }}
+      digest: ${{ steps.detect.outputs.digest }}
     steps:
       - name: Classify changed paths
         id: detect
@@ -242,12 +244,39 @@ jobs:
               write_out(True, f"API error ({exc}); fail-safe native=true")
               raise SystemExit(0)
 
+          digest = any(p.startswith(("scripts/ci/pr-digest",
+                                     "scripts/ci/pr-poster", "scripts/tests/test-pr-digest")) or
+                       p in (".github/workflows/release.yml", "scripts/release/prepare-release-assets.py",
+                             "scripts/ci/check-pr-title.py", "scripts/ci/public-scan.py") for p in paths)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"digest={str(digest).lower()}\n")
           matched = [p for p in paths if any(pat.search(p) for pat in NATIVE_PATTERNS)]
           if matched:
               write_out(True, f"{len(matched)} native/build path(s) changed, e.g. {matched[0]}")
           else:
               write_out(False, f"{len(paths)} non-native path(s) changed")
           PY
+
+  digest-check:
+    needs: changes
+    if: github.event_name == 'pull_request' && needs.changes.outputs.digest != 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.12'
+      - name: Test the release formatter with synthetic data only
+        run: |
+          python3 -m pip install cmarkgfm==2024.11.20 playwright==1.55.0
+          python3 -m playwright install --with-deps chromium --only-shell
+          sudo apt-get install -y fonts-noto-cjk
+          python3 scripts/tests/test-pr-digest.py --gfm --browser
 
   linux-build:
     if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.changes.outputs.native == 'true'
