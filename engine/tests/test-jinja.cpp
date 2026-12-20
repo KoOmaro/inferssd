@@ -1,5 +1,6 @@
 #include <string>
 #include <iostream>
+#include <limits>
 #include <random>
 #include <cstdlib>
 
@@ -677,6 +678,12 @@ static void test_filters(testing & t) {
         "3"
     );
 
+    test_template(t, "int from string with invalid base",
+        "{{ 'abc'|int(default=7, base=-366) }}|{{ 'abc'|int(base=99) }}|{{ 'abc'|int(base=1) }}",
+        json::object(),
+        "7|0|0"
+    );
+
     test_template(t, "float from string",
         "{{ '3.14'|float }}",
         json::object(),
@@ -768,6 +775,12 @@ static void test_filters(testing & t) {
         "{{ data|indent(2) }}",
         {{ "data", "foo\nbar" }},
         "foo\n  bar"
+    );
+
+    test_template(t, "nonpositive indent preserves leading blank lines",
+        "{{ data|indent(-2) }}|{{ data|indent(0, first=true, blank=true) }}",
+        {{"data", "\ntext\n"}},
+        "\ntext\n|\ntext\n"
     );
 
     test_template(t, "indent first only",
@@ -1049,6 +1062,12 @@ static void test_tests(testing & t) {
         "{{ 'yes' if x is divisibleby(2) }}",
         {{"x", 2}},
         "yes"
+    );
+
+    test_template(t, "is divisibleby negative one",
+        "{{ x is divisibleby(-1) }}",
+        {{"x", std::numeric_limits<int64_t>::min()}},
+        "True"
     );
 
     test_template(t, "is eq",
@@ -1459,6 +1478,271 @@ static void test_array_methods(testing & t) {
         "b c "
     );
 
+    test_template(t, "array|select 0 args (truthy)",
+        "{{ [0, 1, '', 'a', none, true, false] | select | list | string }}",
+        json::object(),
+        "[1, 'a', True]"
+    );
+
+    test_template(t, "array|reject 0 args (falsy)",
+        "{{ [0, 1, '', 'a', none, true, false] | reject | list | string }}",
+        json::object(),
+        "[0, '', None, False]"
+    );
+
+    test_template(t, "array|select 1 arg (test)",
+        "{{ [1, 2, 3, 4] | select('odd') | list | string }}",
+        json::object(),
+        "[1, 3]"
+    );
+
+    test_template(t, "array|reject 1 arg (test)",
+        "{{ [1, 2, 3, 4] | reject('odd') | list | string }}",
+        json::object(),
+        "[2, 4]"
+    );
+
+    test_template(t, "array|select 2 args (test + arg)",
+        "{{ [1, 2, 3, 4] | select('gt', 2) | list | string }}",
+        json::object(),
+        "[3, 4]"
+    );
+
+    test_template(t, "array|reject 2 args (test + arg)",
+        "{{ [1, 2, 3, 4] | reject('gt', 2) | list | string }}",
+        json::object(),
+        "[1, 2]"
+    );
+
+    test_template(t, "array|selectattr 1 arg with mixed items",
+        "{{ items | selectattr('id') | list | tojson }}",
+        {{"items", json::array({
+            json({{"id", "a"}}),
+            json({{"id", ""}}),
+            json({{"x", 1}}),
+            42,
+            nullptr,
+        })}},
+        "[{\"id\": \"a\"}]"
+    );
+
+    test_template(t, "array|rejectattr 1 arg with mixed items",
+        "{{ items | rejectattr('id') | list | tojson }}",
+        {{"items", json::array({
+            json({{"id", "a"}}),
+            json({{"id", ""}}),
+            json({{"x", 1}}),
+            42,
+        })}},
+        "[{\"id\": \"\"}, {\"x\": 1}, 42]"
+    );
+
+    test_template(t, "array|selectattr 2 args (defined)",
+        "{{ items | selectattr('id', 'defined') | list | tojson }}",
+        {{"items", json::array({
+            json({{"id", "a"}}),
+            json({{"id", ""}}),
+            json({{"x", 1}}),
+            42,
+        })}},
+        "[{\"id\": \"a\"}, {\"id\": \"\"}]"
+    );
+
+    test_template(t, "array|rejectattr 2 args (defined)",
+        "{{ items | rejectattr('id', 'defined') | list | tojson }}",
+        {{"items", json::array({
+            json({{"id", "a"}}),
+            json({{"id", ""}}),
+            json({{"x", 1}}),
+            42,
+        })}},
+        "[{\"x\": 1}, 42]"
+    );
+
+    test_template(t, "array|selectattr 2 args attribute named like test",
+        "{{ items | selectattr('odd', 'even') | list | tojson }}",
+        {{"items", json::array({
+            json({{"odd", 1}}),
+            json({{"odd", 2}}),
+            json({{"odd", 4}}),
+        })}},
+        "[{\"odd\": 2}, {\"odd\": 4}]"
+    );
+
+    test_template(t, "array|rejectattr 2 args attribute named like test",
+        "{{ items | rejectattr('odd', 'even') | list | tojson }}",
+        {{"items", json::array({
+            json({{"odd", 1}}),
+            json({{"odd", 2}}),
+            json({{"odd", 4}}),
+        })}},
+        "[{\"odd\": 1}]"
+    );
+
+    test_template(t, "array|selectattr numeric and bool attributes on arrays",
+        "{{ items | selectattr(0, 'odd') | list | tojson }}|"
+        "{{ items | selectattr('0', 'odd') | list | tojson }}|"
+        "{{ items | selectattr(true, 'equalto', 'b') | list | tojson }}",
+        {{"items", json::array({
+            json::array({1, "a"}),
+            json::array({2, "b"}),
+            json::array({3, "c"}),
+        })}},
+        "[[1, \"a\"], [3, \"c\"]]|[[1, \"a\"], [3, \"c\"]]|[[2, \"b\"]]"
+    );
+
+    test_template(t, "array|selectattr 3 args (in, ne, eq none, eq array)",
+        "{{ items | selectattr('id', 'in', ['a', 'c']) | list | tojson }}|"
+        "{{ items | selectattr('id', 'in', {'a': 1}) | list | tojson }}|"
+        "{{ items | selectattr('id', 'ne', 'a') | list | tojson }}|"
+        "{{ items | selectattr('id', 'eq', none) | list | tojson }}|"
+        "{{ pairs | selectattr('v', 'equalto', [1, 2]) | list | tojson }}",
+        {
+            {"items", json::array({
+                json({{"id", "a"}}),
+                json({{"id", nullptr}}),
+                json({{"other", 1}}),
+            })},
+            {"pairs", json::array({
+                json({{"v", json::array({1, 2})}}),
+                json({{"v", json::array({3, 4})}}),
+            })},
+        },
+        "[{\"id\": \"a\"}]|[{\"id\": \"a\"}]|[{\"id\": null}, {\"other\": 1}]|[{\"id\": null}]|[{\"v\": [1, 2]}]"
+    );
+
+    test_template(t, "array|selectattr eq/ne on nested lists and reordered dicts",
+        "{{ [{'v': [[1]]}] | selectattr('v', 'ne', [[1]]) | list | length }}|"
+        "{{ [{'v': [[1]]}, {'v': [[2]]}] | selectattr('v', 'eq', [[1]]) | list | tojson }}|"
+        "{{ [{'v': [[1]]}, {'v': [[2]]}] | selectattr('v', 'ne', [[1]]) | list | tojson }}|"
+        "{{ items | selectattr('m', 'eq', {'b': 2, 'a': 1}) | list | length }}|"
+        "{{ items | selectattr('m', 'ne', {'b': 2, 'a': 1}) | list | length }}|"
+        "{{ {'a': [1, {'x': 1, 'y': 2}]} is eq({'a': [1, {'y': 2, 'x': 1}]}) }}|"
+        "{{ {'a': [1, {'x': 1, 'y': 2}]} is ne({'a': [1, {'y': 2, 'x': 1}]}) }}|"
+        "{{ {'a': [1, {'x': 1, 'y': 2}]} is ne({'a': [1, {'y': 3, 'x': 1}]}) }}|"
+        "{{ [1, 2] is eq((1, 2)) }}|{{ [1, 2] is ne((1, 2)) }}",
+        {{"items", json::array({
+            json({{"m", json({{"a", 1}, {"b", 2}})}}),
+            json({{"m", json({{"a", 1}, {"b", 3}})}}),
+        })}},
+        "0|[{\"v\": [[1]]}]|[{\"v\": [[2]]}]|1|1|True|False|True|False|True"
+    );
+
+    test_template(t, "container equality with shared references",
+        "{% set a = [] %}{% set b = [] %}{{ [a, a] is eq([b, b]) }}|"
+        "{% set _ = a.append(a) %}{{ a is eq(a) }}|{{ a is ne(a) }}{% set _ = a.pop() %}",
+        json::object(),
+        "True|True|False"
+    );
+
+    if (!g_python_mode) {
+        t.test("distinct recursive containers raise a comparison error", [](testing & t) {
+            auto a = jinja::mk_val<jinja::value_array>();
+            auto b = jinja::mk_val<jinja::value_array>();
+            a->push_back(a);
+            b->push_back(b);
+            bool raised = false;
+            try {
+                jinja::value_compare(a, b, jinja::value_compare_op::eq);
+            } catch (const jinja::raised_exception &) {
+                raised = true;
+            }
+            a->pop_at(0);
+            b->pop_at(0);
+            t.assert_true("recursive comparison rejected", raised);
+        });
+    }
+
+    test_template(t, "array|selectattr and rejectattr with string indices",
+        "{{ ['ax', 'by', 'az'] | selectattr(0, 'eq', 'a') | list | string }}|"
+        "{{ ['ax', 'by', 'az'] | selectattr('0', 'eq', 'a') | list | string }}|"
+        "{{ ['ax', 'by', 'az'] | selectattr(-1, 'eq', 'z') | list | string }}|"
+        "{{ ['ax', 'by', 'az'] | selectattr('-1', 'eq', 'z') | list | string }}|"
+        "{{ ['ax', 'by', 'az'] | selectattr(true, 'eq', 'y') | list | string }}|"
+        "{{ ['ax', 'by', 'a'] | selectattr(1, 'defined') | list | string }}|"
+        "{{ ['ax', 'by', 'a'] | selectattr(5, 'defined') | list | string }}|"
+        "{{ ['ax', 'by', 'a'] | selectattr(-5, 'defined') | list | string }}|"
+        "{{ ['ax', 'by', 'a'] | rejectattr(1, 'defined') | list | string }}|"
+        "{{ ['αβ', 'αγ', 'βγ'] | selectattr(-1, 'eq', 'γ') | join(',') }}",
+        json::object(),
+        "['ax', 'az']|['ax', 'az']|['az']|[]|['by']|['ax', 'by']|[]|[]|['a']|αγ,βγ"
+    );
+
+    test_template(t, "array|unique basic",
+        "{{ [1, 2, 1, 3, 2] | unique | list | string }}",
+        json::object(),
+        "[1, 2, 3]"
+    );
+
+    test_template(t, "array|unique case_sensitive default false",
+        "{{ ['foo', 'bar', 'foobar', 'FooBar'] | unique | list | string }}",
+        json::object(),
+        "['foo', 'bar', 'foobar']"
+    );
+
+    test_template(t, "array|unique case_sensitive true",
+        "{{ ['foo', 'bar', 'foobar', 'FooBar'] | unique(case_sensitive=true) | list | string }}|"
+        "{{ ['foo', 'Foo'] | unique(true) | list | string }}",
+        json::object(),
+        "['foo', 'bar', 'foobar', 'FooBar']|['foo', 'Foo']"
+    );
+
+    test_template(t, "array|unique with attribute",
+        "{{ items | unique(attribute='id') | list | tojson }}|"
+        "{{ items | unique(case_sensitive=true, attribute='id') | list | tojson }}",
+        {{"items", json::array({
+            json({{"id", "A"}, {"v", 1}}),
+            json({{"id", "a"}, {"v", 2}}),
+            json({{"id", "b"}, {"v", 3}}),
+            json({{"v", 4}}),
+            json({{"v", 5}}),
+        })}},
+        "[{\"id\": \"A\", \"v\": 1}, {\"id\": \"b\", \"v\": 3}, {\"v\": 4}]|"
+        "[{\"id\": \"A\", \"v\": 1}, {\"id\": \"a\", \"v\": 2}, {\"id\": \"b\", \"v\": 3}, {\"v\": 4}]"
+    );
+
+    test_template(t, "array|unique mixed types and empty array",
+        "{{ [1, '1', 1.0, true, 0, false, none, none, (1, 2), (1, 2)] | unique | list | string }}|"
+        "{{ [] | unique | list | string }}",
+        json::object(),
+        "[1, '1', 0, None, (1, 2)]|[]"
+    );
+
+    test_template(t, "array|unique with string indices",
+        "{{ ['ax', 'by', 'az'] | unique(attribute=0) | list | string }}|"
+        "{{ ['ax', 'By', 'az', 'bZ'] | unique(attribute=0) | list | string }}|"
+        "{{ ['ax', 'By', 'az', 'bZ'] | unique(case_sensitive=true, attribute=0) | list | string }}|"
+        "{{ ['ax', 'by', 'az'] | unique(attribute=-1) | list | string }}|"
+        "{{ ['ax', 'by', ''] | unique(attribute=0) | list | string }}|"
+        "{{ ['ax', 'by', 'az'] | unique(attribute=5) | list | string }}|"
+        "{{ ['ax', 'by', 'az'] | unique(attribute=-5) | list | string }}|"
+        "{{ ['αβ', 'αγ', 'βγ'] | unique(attribute=0) | join(',') }}",
+        json::object(),
+        "['ax', 'by']|['ax', 'By']|['ax', 'By', 'bZ']|['ax', 'by', 'az']|['ax', 'by', '']|['ax']|['ax']|αβ,βγ"
+    );
+
+    if (!g_python_mode) {
+        test_template(t, "array|unique with nested arrays",
+            "{{ [[1, 2], [1, 2], [3]] | unique | list | tojson }}",
+            json::object(),
+            "[[1, 2], [3]]"
+        );
+    }
+
+    test_template(t, "tool_calls selectattr defined + map + unique + list pipeline",
+        "{%- set call_ids = message.tool_calls | selectattr('id', 'defined') | map(attribute='id') | unique | list -%}"
+        "{{ call_ids | tojson }}",
+        {{"message", {
+            {"tool_calls", json::array({
+                json({{"id", "call_1"}, {"name", "lookup"}}),
+                json({{"name", "no_id"}}),
+                json({{"id", "call_1"}, {"name", "lookup_dup"}}),
+                json({{"id", "call_2"}, {"name", "search"}}),
+            })},
+        }}},
+        "[\"call_1\", \"call_2\"]"
+    );
+
     test_template(t, "array|tojson",
         "{{ arr|tojson }}",
         {{"arr", json::array({1, 2, 3})}},
@@ -1712,6 +1996,18 @@ static void test_object_methods(testing & t) {
         "{{ none in {'low': 16} }}|{{ none not in {'low': 16} }}", json::object(), "False|True");
     test_template(t, "null membership in array",
         "{{ none in [1, none] }}|{{ none not in [1, 2] }}", json::object(), "True|True");
+    test_template(t, "undefined membership in array and object",
+        "{{ x in ['a', 'b'] }}|{{ x not in ['a', 'b'] }}|"
+        "{{ x in {'a': 1} }}|{{ x not in {'a': 1} }}|"
+        "{%- for r in results if r.tool_call_id not in call_ids -%}{{ r.content }}{%- endfor -%}",
+        {
+            {"call_ids", json::array({"call_1"})},
+            {"results", json::array({
+                json({{"tool_call_id", "call_1"}, {"content", "matched"}}),
+                json({{"content", "unmatched"}}),
+            })},
+        },
+        "False|True|False|True|unmatched");
     test_template(t, "object.get() existing key",
         "{{ obj.get('a') }}",
         {{"obj", {{"a", 1}, {"b", 2}}}},
@@ -2340,6 +2636,7 @@ static void test_fuzzing(testing & t) {
             "{{ 1 / 0 }}",
             "{{ 1 // 0 }}",
             "{{ 1 % 0 }}",
+            "{{ 1 is divisibleby(0) }}",
             "{{ 999999999999999999 * 999999999999999999 }}",
             "{{ -999999999999999999 - 999999999999999999 }}",
             "{{ 1.0 / 0.0 }}",
