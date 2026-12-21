@@ -62,6 +62,7 @@ struct llama_ssd_prefill_pass {
 struct llama_ssd_cpu_sink_runtime {
     const ssd::settings::snapshot & settings;
     const ssd::runtime_services & services;
+    ggml_backend_dev_t gpu_dev = nullptr;
     // The routed experts, described once from the model's expert tensors and the source index; the sink and its GPU
     // tier borrow it for the runtime's lifetime.
     const ssd::store::expert_layout layout;
@@ -115,8 +116,10 @@ struct llama_ssd_cpu_sink_runtime {
     llama_ssd_cpu_sink_runtime(uint64_t context_epoch,
             const std::vector<ssd::store::expert_layout::routed_layer> & routed,
             const ssd::settings::snapshot & configured, const ssd::runtime_services & runtime_services,
-            const ssd::store::source_view & source, bool probe_mode = false)
-        : settings(configured), services(runtime_services), layout(ssd::store::expert_layout::build(routed, source)),
+            const ssd::store::source_view & source, bool probe_mode = false,
+            ggml_backend_dev_t device = nullptr)
+        : settings(configured), services(runtime_services), gpu_dev(device),
+          layout(ssd::store::expert_layout::build(routed, source)),
           epoch(context_epoch) {
         // Supported v0.1 profile: resource-sized RAM cache, model-order priority,
         // fixed eight-expert read ring.
@@ -459,11 +462,15 @@ struct llama_ssd_cpu_sink_runtime {
     // A prompt graph of `tokens` tokens being reserved: the GPU tier's working memory a pass of that many tokens cannot
     // run without, held at that size before the graph takes its room (ssd_cpu_sink_vram_reserve_pass). False refuses
     // the graph.
-    bool reserve_pass(uint32_t tokens) {
+    bool reserve_pass(uint32_t tokens, ssd_reserve_failure * failure = nullptr) {
+        if (failure) { *failure = {}; }
         std::lock_guard<std::mutex> lock(mutex);
         if (!sink || !vram_budget) { return true; }
         char error[512] = {};
         if (!cpu_api->vram_reserve_pass(sink, int(std::min<uint32_t>(tokens, uint32_t(std::numeric_limits<int>::max()))), error, sizeof(error))) {
+            if (failure && cpu_api->vram_last_pass_failure) {
+                cpu_api->vram_last_pass_failure(sink, failure);
+            }
             GGML_LOG_INFO("[ssd_vram_elastic] a pass of %u tokens cannot have its GPU working memory: %s\n",
                 tokens, error);
             return false;
@@ -483,7 +490,8 @@ struct llama_ssd_cpu_sink_runtime {
 
     // A prompt graph of `tokens` tokens that has its memory: the CPU workspace its routed layers need, held at that
     // size (ssd_cpu_prefill_reserve), as the pass's first layer would take it. False refuses the graph.
-    bool reserve_workspace(uint32_t tokens, const llama_ssd_prefill_pass & pass) {
+    bool reserve_workspace(uint32_t tokens, const llama_ssd_prefill_pass & pass, ssd_reserve_failure * failure = nullptr) {
+        if (failure) { *failure = {}; }
         std::lock_guard<std::mutex> lock(mutex);
         if (!sink || !pass.layers) { return true; }
         prefill.initialize(cpu_reg, sink);
@@ -491,6 +499,9 @@ struct llama_ssd_cpu_sink_runtime {
         uint64_t held = 0;
         if (!prefill.reserve(prefill.context, int(std::min<uint32_t>(tokens, uint32_t(std::numeric_limits<int>::max()))),
                 pass.slots, pass.swiglu, pass.post_exp_norm, &held, error, sizeof(error))) {
+            if (failure && prefill.last_reserve_failure) {
+                prefill.last_reserve_failure(prefill.context, failure);
+            }
             prefill_workspace = 0;
             GGML_LOG_INFO("[ssd_cpu_prefill] a pass of %u tokens cannot have its workspace: %s\n", tokens, error);
             return false;
@@ -551,8 +562,10 @@ struct llama_ssd_executor_group {
     }
 
     void add(uint64_t epoch, const std::vector<routed_layer> & routed, const ssd::settings::snapshot & settings,
-            const ssd::runtime_services & services, const ssd::store::source_view & sources, bool probe_mode = false) {
-        auto executor = std::make_unique<llama_ssd_cpu_sink_runtime>(epoch, routed, settings, services, sources, probe_mode);
+            const ssd::runtime_services & services, const ssd::store::source_view & sources, bool probe_mode = false,
+            ggml_backend_dev_t device = nullptr) {
+        auto executor = std::make_unique<llama_ssd_cpu_sink_runtime>(
+            epoch, routed, settings, services, sources, probe_mode, device);
         if (!executors.empty()) {
             const auto & first = *primary().layout.abi();
             const auto & next = *executor->layout.abi();
@@ -626,9 +639,14 @@ struct llama_ssd_executor_group {
         return true;
     }
 
-    bool reserve_pass(uint32_t tokens) {
+    bool reserve_pass(uint32_t tokens, ggml_backend_dev_t * failed_dev = nullptr, ssd_reserve_failure * failure = nullptr) {
+        if (failed_dev) { *failed_dev = nullptr; }
+        if (failure) { *failure = {}; }
         for (auto & executor : executors) {
-            if (!executor->reserve_pass(tokens)) {
+            ssd_reserve_failure exec_fail = {};
+            if (!executor->reserve_pass(tokens, &exec_fail)) {
+                if (failed_dev) { *failed_dev = executor->gpu_dev; }
+                if (failure) { *failure = exec_fail; }
                 release_pass();
                 return false;
             }
@@ -642,7 +660,9 @@ struct llama_ssd_executor_group {
 
     // A prompt graph's CPU workspace (llama_ssd_cpu_sink_runtime::reserve_workspace): each executor's, for the sink
     // nodes it runs.
-    bool reserve_workspace(uint32_t tokens, const std::vector<std::unique_ptr<llama_ssd_cpu_sink_node>> & nodes) {
+    bool reserve_workspace(uint32_t tokens, const std::vector<std::unique_ptr<llama_ssd_cpu_sink_node>> & nodes,
+            ssd_reserve_failure * failure = nullptr) {
+        if (failure) { *failure = {}; }
         for (auto & executor : executors) {
             llama_ssd_prefill_pass pass;
             for (const auto & node : nodes) {
@@ -657,7 +677,9 @@ struct llama_ssd_executor_group {
                     node->activation.kind == SSD_CPU_SINK_ACTIVATION_SWIGLU_OAI_MOE;
                 pass.post_exp_norm = pass.post_exp_norm || node->post_exp_norm;
             }
-            if (!executor->reserve_workspace(tokens, pass)) {
+            ssd_reserve_failure exec_fail = {};
+            if (!executor->reserve_workspace(tokens, pass, &exec_fail)) {
+                if (failure) { *failure = exec_fail; }
                 release_workspace();
                 return false;
             }
