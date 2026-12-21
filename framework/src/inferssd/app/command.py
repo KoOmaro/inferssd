@@ -8,12 +8,13 @@ import os
 import sys
 import uuid
 from pathlib import Path
+from typing import Optional
 
 from inferssd.app.hub import download
 from inferssd.configuration.settings import host_platform, schema
 from inferssd.launch import typed_command
 from inferssd.launch.resources import data_directory, installed_resources, read_resources
-from inferssd.launch.typed import LOOPBACK, connect_host, listen_host
+from inferssd.launch.typed import LOOPBACK, connect_host, listen_host, reject_mmproj_conflicts
 from inferssd.platform.captured_command import run_captured
 from inferssd.platform.resources import scope_memory
 from inferssd.platform.windows import win32
@@ -45,6 +46,13 @@ def add_commands(commands: argparse._SubParsersAction[argparse.ArgumentParser]) 
             metavar="FNAME,...",
             help="extra GGUF shards of the model, comma separated, repeatable: a per-layer "
             "embedding table kept apart from the model, say",
+        )
+        parser.add_argument(
+            "-mm",
+            "--mmproj",
+            type=Path,
+            metavar="PATH",
+            help="multimodal projector GGUF for image or audio input",
         )
         parser.add_argument(
             "--draft-model",
@@ -166,6 +174,12 @@ def run(args: argparse.Namespace) -> int:
         raise ValueError("choose --machine or --reprofile")
     if args.hf_file is not None and not args.hf_repo:
         raise ValueError("--hf-file requires --hf-repo")
+    mmproj: Optional[Path] = None
+    if args.mmproj is not None:
+        mmproj = args.mmproj.expanduser().absolute()
+        if not mmproj.is_file():
+            raise ValueError(f"mmproj file does not exist: {mmproj}")
+        reject_mmproj_conflicts((), os.environ, platform=host_platform())
     resources = args.resources or installed_resources()
     if not resources.is_file():
         raise ValueError(
@@ -184,7 +198,8 @@ def run(args: argparse.Namespace) -> int:
     state.mkdir(parents=True, exist_ok=True)
     policy_path = state / ("policy-" + uuid.uuid4().hex + ".json")
     if args.hf_repo:
-        # The managed launcher does not wire --mmproj yet, so skip companion projectors here.
+        # Only load a multimodal projector when explicitly passed via --mmproj, so text-only -hf
+        # launches stay unchanged.
         model = download(
             args.hf_repo,
             args.revision,
@@ -226,6 +241,8 @@ def run(args: argparse.Namespace) -> int:
             command.extend(["--" + name.replace("_", "-"), str(option)])
     for shard in args.shards:
         command.extend(["--shard", shard])
+    if mmproj is not None:
+        command.extend(["--mmproj", str(mmproj)])
     if args.draft_model is not None:
         draft_value = (
             "off"
