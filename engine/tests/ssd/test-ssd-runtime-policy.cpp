@@ -748,12 +748,12 @@ static void mapped_decode_policy_contract() {
             "measured per-layer variability widens deadband above dispatch floor");
     }
 
-    // 8. Deferred initial evaluation (derived from capacity coverage & wiring vs dispatch cost), unbiased
-    // signed residual, F11 multi-row transition without premature mapping activation, and warm-cache
-    // recovery in both modes without any single-row mapped gap.
+    // 8. Deferred initial evaluation (derived from committed pages, slot capacity coverage, and decode
+    // sample presence), unbiased signed residual, multi-row transition without premature mapping
+    // activation, and warm-cache recovery in both modes without any single-row mapped gap.
     {
         constexpr size_t N = 16;
-        // (a) Deferral decision derives purely from committed pages & slot capacity coverage (no startup constant).
+        // (a) Only a partially cached model with committed pages can defer before its first decode sample.
         mapped_decode_policy io_heavy;
         io_heavy.init(N, { 15.4e6 }, std::vector<size_t>(N, 0));
         check(!io_heavy.should_defer_initial(0, 12, 16),
