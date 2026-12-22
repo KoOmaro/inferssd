@@ -845,9 +845,12 @@ struct sink_vram {
             selected.request_index = int32_t(index);
             selected.source = item.source;
             if (item.source == SSD_VRAM_PREFILL_TRANSIENT_RAM) {
+                const bool hit_aligned = source[index].cache_hit >= 0
+                    ? cache.entries[size_t(source[index].cache_hit)].aligned_zero
+                    : payload_align_zero;
                 for (int role = 0; role < 3; ++role) {
                     if (!source[index].role[role].nbytes) { continue; }
-                    const size_t offset = payload_align_zero ? size_t(0) : source[index].role[role].data_offset;
+                    const size_t offset = hit_aligned ? size_t(0) : source[index].role[role].data_offset;
                     const char * base = source[index].cache_hit >= 0
                         ? static_cast<const char *>(cache.data(source[index].cache_hit, role))
                         : staging_slot_data(source[index].staging_hit, role);
@@ -954,8 +957,8 @@ struct sink_vram {
         return { prefill_lane.token_bytes, prefill_lane.output_bytes,
             prefill_lane.engine == SSD_VRAM_PREFILL_ENGINE_BATCHED, prefill_lane.in_place != 0 };
     }
-    double overhead_row_prior(double locked_us_per_mb) const {
-        return ssd::place::overhead_row_prior(prior, lane_geometry(), locked_us_per_mb);
+    double overhead_row_share(double locked_us_per_mb) const {
+        return ssd::place::overhead_row_share(prior, lane_geometry(), locked_us_per_mb);
     }
     // After each grouped-prefill layer: read_us is the I/O time with reads in flight, layer_us the layer so far. The
     // batched lanes' lines are refit over the last pass's layers; table() then builds the cost table from them (with
@@ -985,7 +988,7 @@ struct sink_vram {
         measured.read_bytes = read_bytes; measured.read_us = read_us; measured.ntokens = plan.ntokens;
         const auto fitted = ssd::place::observe_prefill_lines(learning, cost, prior, measured);
         const auto & overhead = fitted.overhead;
-        ssd::place::observe_prefill_overhead(learning, cost, overhead, overhead_row_prior(table().locked_us_per_mb));
+        ssd::place::observe_prefill_overhead(learning, cost, overhead, overhead_row_share(table().locked_us_per_mb));
         const ssd_place_table t = table();
         GGML_LOG_INFO(
             "[ssd_cpu_prefill_cost] calibrated=%llu tokens=%d samples=%zu gpu_samples=%zu gpu_host_samples=%zu "

@@ -725,6 +725,7 @@ if (TARGET ggml-ssd-host)
     target_include_directories(test-ssd-cache-lease PRIVATE ../ggml/src)
     target_link_libraries(test-ssd-cache-lease PRIVATE ggml-ssd-host ggml-base Threads::Threads)
     add_test(NAME test-ssd-cache-lease COMMAND test-ssd-cache-lease)
+    set_property(TEST test-ssd-cache-lease PROPERTY RUN_SERIAL TRUE)
     inferssd_ci_test(test-ssd-cache-lease test-ssd-cache-lease)
 endif()
 
@@ -908,6 +909,13 @@ if (TARGET ggml-cpu)
     add_test(NAME ssd_cpu_sink_rows_d1 COMMAND test-ssd-cpu-sink --rows-tests --threads 2 --ring-experts 1
         --fixture read_fixed=1 --fixture profile=0)
     set_tests_properties(ssd_cpu_sink_rows ssd_cpu_sink_rows_d1 PROPERTIES TIMEOUT 180)
+    # The experts of a decode step in the RAM cache's slots, for a device that maps them: whole in the slots named, and
+    # the cache as the CPU's runs leave it.
+    add_test(NAME ssd_cpu_sink_slots COMMAND test-ssd-cpu-sink --slots-tests --threads 4 --ring-experts 8
+        --fixture read_fixed=0 --fixture profile=0)
+    add_test(NAME ssd_cpu_sink_slots_d1 COMMAND test-ssd-cpu-sink --slots-tests --threads 2 --ring-experts 1
+        --fixture read_fixed=0 --fixture profile=0)
+    set_tests_properties(ssd_cpu_sink_slots ssd_cpu_sink_slots_d1 PROPERTIES TIMEOUT 180)
     # Muse Spark's experts with their post norm (Q8_0; BF16, also from native payload ranges and the RAM cache) in
     # decode and grouped prefill, against the MoE graph Muse builds, bit for bit.
     add_test(NAME ssd_cpu_sink_muse_q8_0 COMMAND test-ssd-cpu-sink --muse-q8-test --threads 2)
@@ -1435,6 +1443,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     if (LLAMA_SSD_STORE)
         target_compile_definitions(test-llama-archs PRIVATE LLAMA_SSD_STORE=1)
     endif()
+    # Decode's experts in the RAM cache's slots, for a GPU that maps them: needs a Mac's own GPU, so it is not a CTest
+    # test. Run it there with test-llama-archs --ssd-slots -s 42.
     llama_test(test-llama-archs NAME test-llama-archs-nextn ARGS --nextn -s 42)
     inferssd_ci_test(test-llama-archs test-llama-archs-nextn)
     # a recurrent state kept inside a ubatch, on the CPU alone
