@@ -13,6 +13,7 @@
 #include "chat.h"
 #include "common.h"
 #include "ggml.h"
+#include "inferssd/chat-templates.h"
 #include "log.h"
 
 #include <algorithm>
@@ -5087,6 +5088,186 @@ static void test_reka_edge_common_path() {
     }
 }
 
+// The messages llama-cli renders for one user message with this content: it writes its media markers into the string.
+static std::vector<common_chat_msg> cli_messages(const common_chat_templates * tmpls, const std::string & content,
+                                                 const std::string & marker) {
+    common_chat_msg msg;
+    msg.role    = "user";
+    msg.content = content;
+    std::vector<common_chat_msg> msgs = { msg };
+    inferssd::chat::cli_media_parts(tmpls, msgs, marker);
+    return msgs;
+}
+
+static void assert_same_render(const common_chat_params & expected, const common_chat_params & actual) {
+    assert_equals(expected.prompt, actual.prompt);
+    assert_equals(expected.prompt_input_spans.size(), actual.prompt_input_spans.size());
+    for (size_t i = 0; i < expected.prompt_input_spans.size(); ++i) {
+        assert_equals(expected.prompt_input_spans[i].offset, actual.prompt_input_spans[i].offset);
+        assert_equals(expected.prompt_input_spans[i].length, actual.prompt_input_spans[i].length);
+    }
+}
+
+// Inkling gives each image a message block of its own, <|message_user|><|content_image|>...<|end_message|>: the prompt
+// holds <|message_user|>, the media marker and <|end_message|>, and mtmd puts <|content_image|> before the image. Text
+// parts keep a <|content_text|> block each.
+static void test_inkling_media_blocks() {
+    printf("[%s]\n", __func__);
+    auto tmpls = read_templates("models/templates/thinkingmachines-Inkling-2-Mini.jinja");
+    const std::string M = "<__media_test__>";
+    const std::string U = "<|message_user|>";
+    const std::string T = "<|content_text|>";
+    const std::string E = "<|end_message|>";
+
+    const auto render = [&](const std::vector<std::pair<std::string, std::string>> & parts, bool prompt_only) {
+        common_chat_msg msg;
+        msg.role = "user";
+        for (const auto & [type, text] : parts) {
+            common_chat_msg_content_part part;
+            part.type = type;
+            part.text = text;
+            msg.content_parts.push_back(part);
+        }
+        common_chat_templates_inputs inputs;
+        inputs.messages = { msg };
+        inputs.prompt_only = prompt_only;
+        return common_chat_templates_apply(tmpls.get(), inputs);
+    };
+    const auto assert_span_at = [](const common_chat_params & params, const std::string & text) {
+        const size_t pos = params.prompt.find(text);
+        const bool found = pos != std::string::npos && std::any_of(params.prompt_input_spans.begin(),
+            params.prompt_input_spans.end(), [&](const llama_tokenize_input_span & span) {
+                return size_t(span.offset) == pos && size_t(span.length) == text.size();
+            });
+        if (!found) {
+            throw std::runtime_error("no input span for '" + text + "' in: " + params.prompt);
+        }
+    };
+
+    const std::vector<std::pair<std::string, std::string>> with_images = {
+        { "text", "Describe" }, { "media_marker", M }, { "media_marker", M }, { "text", "briefly" } };
+    const auto full = render(with_images, false);
+    const std::string blocks = U + T + "Describe" + E + U + M + E + U + M + E + U + T + "briefly" + E;
+    if (full.prompt.find(blocks) == std::string::npos) {
+        throw std::runtime_error("Inkling image blocks: expected " + blocks + " in: " + full.prompt);
+    }
+    assert_span_at(full, "Describe");
+    assert_span_at(full, M);
+    assert_span_at(full, "briefly");
+
+    // the prompt-only render of the prefix cache gives the same prompt and spans
+    assert_same_render(full, render(with_images, true));
+
+    // a text-only request keeps one block per part
+    const auto text_only = render({ { "text", "Describe" }, { "text", "briefly" } }, false);
+    const std::string text_blocks = U + T + "Describe" + E + U + T + "briefly" + E;
+    if (text_only.prompt.find(text_blocks) == std::string::npos) {
+        throw std::runtime_error("Inkling text blocks: expected " + text_blocks + " in: " + text_only.prompt);
+    }
+
+    // llama-cli writes the media marker and the text of its message into one string: the image gets the block a
+    // server request gives it, and the caption a block of its own
+    common_chat_templates_inputs cli_inputs;
+    cli_inputs.messages = cli_messages(tmpls.get(), M + "caption", M);
+    const auto from_cli = common_chat_templates_apply(tmpls.get(), cli_inputs);
+    const std::string cli_blocks = U + M + E + U + T + "caption" + E;
+    if (from_cli.prompt.find(cli_blocks) == std::string::npos) {
+        throw std::runtime_error("Inkling CLI image blocks: expected " + cli_blocks + " in: " + from_cli.prompt);
+    }
+    assert_same_render(render({ { "media_marker", M }, { "text", "caption" } }, false), from_cli);
+
+    // a CLI message without a marker keeps its string, and so does a message for another template
+    assert_equals(std::string("caption"), cli_messages(tmpls.get(), "caption", M).at(0).content);
+    auto gemma = read_templates("models/templates/google-gemma-4-31B-it.jinja");
+    assert_equals(M + "caption", cli_messages(gemma.get(), M + "caption", M).at(0).content);
+}
+
+// DeepSeek V4.1 joins the content blocks of a message with two newlines, an image being the block <｜deepseek_image｜>,
+// in the bundled template and in the templates of the unsloth and ISTA-DASLab GGUFs. A message with images gets that
+// layout with the media marker in place of each image (mtmd puts the image there). A message without one keeps its
+// rendering, its text parts joined with one newline.
+static void test_deepseek_v41_media_blocks() {
+    printf("[%s]\n", __func__);
+    const std::string M    = "<__media_test__>";
+    const std::string IMG  = "<｜deepseek_image｜>";
+    const std::string USER = "<｜User｜>";
+    const auto user = [](const std::vector<std::pair<std::string, std::string>> & parts) {
+        common_chat_msg msg;
+        msg.role = "user";
+        for (const auto & [type, text] : parts) {
+            msg.content_parts.push_back({ type, text });
+        }
+        return msg;
+    };
+    common_chat_msg answer;
+    answer.role    = "assistant";
+    answer.content = "ok";
+    common_chat_templates_inputs inputs;
+    const auto with_images =
+        user({ { "text", "Describe" }, { "media_marker", M }, { "media_marker", M }, { "text", "briefly" } });
+    inputs.messages = { user({ { "text", "a" }, { "text", "b" } }), answer, with_images };
+    inputs.add_generation_prompt = true;
+    inputs.enable_thinking       = false;
+    const std::string expected = "<｜begin▁of▁sentence｜>" + USER + "a\nb<｜Assistant｜></think>ok<｜end▁of▁sentence｜>" +
+                                 USER + "Describe\n\n" + M + "\n\n" + M + "\n\nbriefly<｜Assistant｜></think>";
+
+    for (const std::string path : { "models/templates/deepseek-ai-DeepSeek-V4.1.jinja",
+                                    "models/templates/unsloth-DeepSeek-V4.1-Flash-1017.jinja",
+                                    "models/templates/ISTA-DASLab-DeepSeek-V4.1-Flash-1017.jinja" }) {
+        auto tmpls = read_templates(path);
+        inputs.prompt_only = false;
+        const auto full = common_chat_templates_apply(tmpls.get(), inputs);
+        assert_equals(expected, full.prompt);
+
+        // the template's own rendering of image blocks, with the marker in place of each
+        common_chat_template          tmpl(read_file(path), "", "");
+        autoparser::generation_params own;
+        own.messages = json::array({
+            { { "role", "user" }, { "content", "a\nb" } },
+            { { "role", "assistant" }, { "content", "ok" } },
+            { { "role", "user" }, { "content", json::array({ { { "type", "text" }, { "text", "Describe" } },
+                                                             { { "type", "image" } },
+                                                             { { "type", "image" } },
+                                                             { { "type", "text" }, { "text", "briefly" } } }) } },
+        });
+        own.add_generation_prompt = true;
+        own.enable_thinking       = false;
+        std::string own_prompt    = common_chat_template_direct_apply(tmpl, own);
+        string_replace_all(own_prompt, IMG, M);
+        assert_equals(own_prompt, full.prompt);
+
+        // each text part and each marker is message input, the separators between them are the template's
+        std::string inputs_in_turn;
+        for (const auto & span : full.prompt_input_spans) {
+            if (size_t(span.offset) > full.prompt.rfind(USER)) {
+                inputs_in_turn += "[" + full.prompt.substr(span.offset, span.length) + "]";
+            }
+        }
+        assert_equals("[Describe][" + M + "][" + M + "][briefly]", inputs_in_turn);
+
+        // the prompt-only render of the prefix cache gives the same prompt and spans
+        inputs.prompt_only = true;
+        assert_same_render(full, common_chat_templates_apply(tmpls.get(), inputs));
+
+        // llama-cli writes its media markers and text into one string: an image given there renders as the same
+        // parts do in a server request, and a CLI message without a marker keeps its string
+        const std::vector<std::pair<std::string, std::vector<std::pair<std::string, std::string>>>> cli_cases = {
+            { M + "caption", { { "media_marker", M }, { "text", "caption" } } },
+            { "Describe" + M + M + "caption",
+              { { "text", "Describe" }, { "media_marker", M }, { "media_marker", M }, { "text", "caption" } } },
+        };
+        for (const auto & [content, parts] : cli_cases) {
+            common_chat_templates_inputs cli_inputs;
+            cli_inputs.messages = cli_messages(tmpls.get(), content, M);
+            common_chat_templates_inputs server_inputs;
+            server_inputs.messages = { user(parts) };
+            assert_same_render(common_chat_templates_apply(tmpls.get(), server_inputs),
+                               common_chat_templates_apply(tmpls.get(), cli_inputs));
+        }
+        assert_equals(std::string("caption"), cli_messages(tmpls.get(), "caption", M).at(0).content);
+    }
+}
+
 // Test the developer role to system workaround with a simple mock template
 static void test_developer_role_to_system_workaround() {
     LOG_DBG("%s\n", __func__);
@@ -5573,6 +5754,8 @@ int main(int argc, char ** argv) {
         test_responses_user_context();
         test_anthropic_system_messages();
         test_reka_edge_common_path();
+        test_inkling_media_blocks();
+        test_deepseek_v41_media_blocks();
         test_template_reasoning();
         test_reasoning_end_layouts();
         test_prompt_only();
