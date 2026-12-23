@@ -1188,6 +1188,29 @@ if ((GGML_CUDA OR GGML_HIP) AND TARGET ggml-cpu)
     endif()
 endif()
 
+# Regression test for Blackwell native NVFP4 fast GEMM (F3/F4/F5/F6: racecheck, padded views, prec_src1, 5-candidate scale).
+# Kept out of CTest so it never acquires a shared GPU on its own; run explicitly on an owned CUDA or HIP GPU:
+#   cmake --build <build-dir> --target test-cuda-nvfp4-fast && <build-dir>/bin/test-cuda-nvfp4-fast
+if ((GGML_CUDA OR GGML_HIP) AND TARGET ggml-cpu)
+    add_executable(test-cuda-nvfp4-fast ssd/test-cuda-nvfp4-fast.cpp)
+    target_compile_features(test-cuda-nvfp4-fast PRIVATE cxx_std_17)
+    target_include_directories(test-cuda-nvfp4-fast PRIVATE ../ggml/src)
+    if (TARGET ssd-vram-tier-gpu)
+        get_target_property(nvfp4_test_language ssd-vram-tier-gpu SSD_GPU_LANGUAGE)
+        if (nvfp4_test_language STREQUAL "HIP")
+            get_target_property(CMAKE_HIP_ARCHITECTURES ssd-vram-tier-gpu SSD_GPU_ARCHITECTURES)
+            enable_language(HIP)
+            set_source_files_properties(ssd/test-cuda-nvfp4-fast.cpp PROPERTIES LANGUAGE HIP)
+        endif()
+        target_link_libraries(test-cuda-nvfp4-fast PRIVATE ggml ggml-cpu ssd-vram-tier-gpu)
+    elseif (GGML_CUDA)
+        find_package(CUDAToolkit REQUIRED)
+        target_link_libraries(test-cuda-nvfp4-fast PRIVATE ggml ggml-cpu ggml-cuda CUDA::cudart)
+    else()
+        target_link_libraries(test-cuda-nvfp4-fast PRIVATE ggml ggml-cpu ggml-hip)
+    endif()
+endif()
+
 if (GGML_CUDA AND GGML_CUDA_GRAPHS)
     find_package(CUDAToolkit REQUIRED)
     if (CUDAToolkit_VERSION VERSION_GREATER_EQUAL 11.4)
@@ -1420,6 +1443,13 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         ${PROJECT_SOURCE_DIR}/src
         ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
     inferssd_ci_test(test-kimi-deepseek2-guards test-kimi-deepseek2-guards)
+
+    llama_build_and_test(ssd/test-model-prec-src.cpp)
+    target_include_directories(test-model-prec-src PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src
+        ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/include)
+    inferssd_ci_test(test-model-prec-src test-model-prec-src)
     # TODO: disabled on loongarch64 because the ggml-ci node lacks Python 3.8
     if (NOT ${CMAKE_SYSTEM_PROCESSOR} MATCHES "loongarch64")
         llama_build_and_test(test-json-schema-to-grammar.cpp   WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
