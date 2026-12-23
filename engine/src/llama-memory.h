@@ -20,6 +20,10 @@ class llama_batch_allocr;
 class llama_io_write_i;
 class llama_io_read_i;
 
+namespace ssd {
+struct sparse_space_ledger;
+}
+
 // The saved state is valid, but the live cache cannot currently admit it.
 struct llama_state_capacity_error : std::runtime_error {
     using std::runtime_error::runtime_error;
@@ -82,6 +86,14 @@ struct llama_kv_spill_budget {
     // Optional policy query invoked right before instantiating a new SSD KV backing so initial
     // spills start directly in cached mmap mode when host headroom already permits it.
     std::function<bool(uint64_t ssd_active_bytes)> should_enable_ssd_page_cache;
+
+    // Optional query reporting available bytes on the SSD spill volume (tests only; unset in
+    // production so kv_backing queries the OS / fallocate directly).
+    std::function<bool(uint64_t & avail)> ssd_sparse_avail_space;
+
+    // Shared sparse-space admission ledger across all kv_backing files created under this budget
+    // (e.g. base + SWA caches in unified iSWA contexts). Lazily initialized on first SSD backing.
+    std::shared_ptr<ssd::sparse_space_ledger> ssd_sparse_ledger;
 
     // Called before rebinding any layer's backing storage.
     // spilled_delta is the net change in off-home spilled layers (+k on RESIDENT->HOST/SSD,

@@ -2814,6 +2814,102 @@ bool test_ssd_q8_retention_and_recovery(ggml_backend_t cpu, fake_gpu_growable & 
         }
     }
 
+    // 8c-sparse (F2a/F2b): Live multi-chunk SSD-to-SSD F16 -> Q8_0 conversion on a unified
+    // multi-sequence sparse cache (32,768 cells x 128 elems => 4,456,448 B Q8_0/store = 2 chunks
+    // per store = 4 direct writes total). Verify BOTH:
+    //   - fail_write == 2 (chunk 2 of K, after chunk 1 overwrote ~4 MiB of K in place)
+    //   - fail_write == 4 (chunk 2 of V, after K finished and chunk 1 overwrote ~4 MiB of V in place)
+    // restore BOTH K and V bit-for-bit as F16 with clean refusal and unchanged accounting.
+    for (int fail_write : { 2, 4 }) {
+        constexpr uint32_t mc_layers  = 1;
+        constexpr uint32_t mc_heads   = 2;
+        constexpr uint32_t mc_hdim    = 64;  // row = 128 elems -> 256 B F16, 136 B Q8_0
+        constexpr int64_t  mc_row     = mc_heads * mc_hdim;
+        constexpr uint32_t mc_cells   = 32768; // 32768 * 136 B = 4,456,448 B > 4 MiB chunk => 2 chunks/store
+        constexpr uint32_t mc_grow    = 16384;
+        constexpr uint32_t mc_max     = 65536;
+
+        auto model = make_model(mc_layers, mc_heads, mc_hdim, mc_hdim);
+        llama_kv_cache kv(*model, GGML_TYPE_F16, GGML_TYPE_F16, /*v_trans*/ false, /*offload*/ false,
+                /*unified*/ true, mc_max, /*n_seq_max*/ 2, /*n_pad*/ 1, /*n_swa*/ 0,
+                LLAMA_SWA_TYPE_NONE, {}, {}, "", mc_grow, &gpu.device);
+
+        int32_t spilled_count = 0;
+        auto budget = std::make_shared<llama_kv_spill_budget>();
+        budget->spill_directory = directory.u8string();
+        budget->host_spill      = false;
+        budget->host_buft       = llama_kv_growable_buft(ggml_backend_get_device(cpu));
+        budget->dynamic_q8      = false; // seed F16 sparse SSD layer first
+        budget->device_limit[&gpu.device]  = 0;
+        budget->device_shared[&gpu.device] = false;
+        budget->host_limit                 = 0;
+        budget->synchronize                = [&](int32_t delta) { spilled_count += delta; };
+        ok = require(kv.set_kv_spill(budget), "8c-sparse: budget accepted") && ok;
+
+        // Grow to 32,768 cells so the single layer spills to sparse SSD as F16, then mark live cells
+        // and write deterministic non-zero F16 rows across BOTH chunk 1 and chunk 2!
+        ok = require(kv.grow_cells(mc_cells), "8c-sparse: grew to 32,768 cells on sparse SSD") && ok;
+        ok = require(kv.ssd_backing_is_sparse() && kv.get_n_layers_in_tier(T::SSD) == mc_layers &&
+                     kv.get_n_layers_quantized() == 0 && spilled_count == 1,
+                     "8c-sparse: seeded uncompressed sparse SSD F16 layer") && ok;
+
+        // Mark cell mc_cells - 1 as used via a small synthetic batch? Even cleaner: write all mc_cells
+        // rows (checking chunk 1 prefix AND chunk 2 tail!) and call compress_one_device_f16_layer()
+        // which copies copy_cells = get_size() = 32,768!
+        std::vector<ggml_fp16_t> ref_k(size_t(mc_row) * mc_cells);
+        std::vector<ggml_fp16_t> ref_v(size_t(mc_row) * mc_cells);
+        for (size_t i = 0; i < ref_k.size(); ++i) {
+            ref_k[i] = ggml_fp32_to_fp16(float(1 + int((i * 7 + fail_write) % 19)) * 0.25f);
+            ref_v[i] = ggml_fp32_to_fp16(float(1 + int((i * 11 + fail_write * 3) % 23)) * 0.25f);
+        }
+        write_f16_layer_rows(kv, 0, 0, 0, mc_cells, mc_row, ref_k);
+        write_f16_layer_rows(kv, 1, 0, 0, mc_cells, mc_row, ref_v);
+
+        // Also seed 1 used cell so max_stream_used() > 0 (disabling the empty-layer zero_ssd_range shortcut!).
+        llama_vocab vocab;
+        ok = require(apply_tokens(kv, vocab, uint32_t(mc_row), 0, 1), "8c-sparse: marked cache non-empty") && ok;
+        // Re-write cell 0 with exact ref_k / ref_v sentinel so the full 32,768-row compare is exact.
+        write_f16_layer_rows(kv, 0, 0, 0, 1, mc_row, std::vector<ggml_fp16_t>(ref_k.begin(), ref_k.begin() + mc_row));
+        write_f16_layer_rows(kv, 1, 0, 0, 1, mc_row, std::vector<ggml_fp16_t>(ref_v.begin(), ref_v.begin() + mc_row));
+
+        int write_calls = 0;
+        kv.set_ssd_write_fail_hook_for_test([&](size_t /*off*/, size_t /*bytes*/) -> bool {
+            ++write_calls;
+            return write_calls == fail_write;
+        });
+
+        budget->dynamic_q8 = true;
+        const bool compressed = kv.compress_one_device_f16_layer();
+        kv.set_ssd_write_fail_hook_for_test({});
+
+        ok = require(write_calls >= fail_write,
+                     fail_write == 2 ? "8c-sparse[K-chunk2]: reached 2nd K write before failure"
+                                     : "8c-sparse[V-chunk2]: reached 2nd V write after K + V chunk 1") && ok;
+        ok = require(!compressed,
+                     fail_write == 2 ? "8c-sparse[K-chunk2]: refused cleanly on K chunk 2 failure"
+                                     : "8c-sparse[V-chunk2]: refused cleanly on V chunk 2 failure") && ok;
+        ok = require(kv.get_n_layers_in_tier(T::SSD) == mc_layers &&
+                     kv.get_n_layers_quantized() == 0 && spilled_count == 1,
+                     "8c-sparse: layer remained uncompressed F16 on SSD with unchanged accounting") && ok;
+
+        ggml_context * vctx = ggml_init({ ggml_tensor_overhead() * 32, nullptr, true });
+        const llama_kv_cache::slot_info sinfo = { 0, 0, { 0 }, { {} } };
+        ggml_tensor * tk = kv.get_k(vctx, 0, mc_cells, sinfo);
+        ggml_tensor * tv = kv.get_v(vctx, 0, mc_cells, sinfo);
+        ok = require(tk != nullptr && tk->type == GGML_TYPE_F16 &&
+                     tv != nullptr && tv->type == GGML_TYPE_F16,
+                     "8c-sparse: K and V views remained F16 after partial chunk rollback") && ok;
+        if (tk && tv) {
+            std::vector<ggml_fp16_t> got_k(size_t(mc_row) * mc_cells);
+            std::vector<ggml_fp16_t> got_v(size_t(mc_row) * mc_cells);
+            ggml_backend_tensor_get(tk, got_k.data(), 0, got_k.size() * sizeof(ggml_fp16_t));
+            ggml_backend_tensor_get(tv, got_v.data(), 0, got_v.size() * sizeof(ggml_fp16_t));
+            ok = require(got_k == ref_k && got_v == ref_v,
+                         fail_write == 2 ? "8c-sparse[K-chunk2]: all 32,768 K and V rows bit-exact F16 after K chunk-2 rollback"
+                                         : "8c-sparse[V-chunk2]: all 32,768 K and V rows bit-exact F16 after V chunk-2 rollback") && ok;
+        }
+        ggml_free(vctx);
+    }
     return ok;
 }
 
@@ -5774,6 +5870,250 @@ bool test_vulkan_admission_and_vmm_rounding(
                          kv->get_n_layers_in_tier(llama_kv_cache::kv_tier::RESIDENT) == 2 &&
                          ugpu.shared_staging_held == 0,
                          "10n-unit: 1030 MiB free commits both K & V above reserve while 34 MiB staging is live") && ok;
+        }
+
+        // 10n-grow-shared (shared-GPU growth without host or SSD spill):
+        //   Mirrors production fit_context on a shared-GPU-only host (unified multi-sequence,
+        //   n_seq_max=2, host_spill=false, host_buft=nullptr, device_shared=true, no SSD dir).
+        //   A) At 1,025 MiB free vs 1,024 MiB reserve: grow_cells(32768) must refuse cleanly
+        //      without throwing or dropping K/V, leaving live F16 rows bit-exact and tier/budget
+        //      accounting untouched.
+        //   B) At 1,030 MiB free vs 1,024 MiB reserve: tight-memory Q8_0 conversion succeeds cleanly
+        //      and grows the cache with readable Q8_0 live rows and exact budget accounting.
+        //   C) With admission headroom unreported and a mid-conversion V commit refusal (still
+        //      host_buft=nullptr): emergency host Q8_0 preservation keeps live rows readable without
+        //      throwing and maintains consistent tier & budget accounting.
+        {
+            const uint32_t init_cells = 16384;
+            const int64_t  row_ne0    = 1024;
+            const size_t   f16_row    = ggml_row_size(GGML_TYPE_F16, row_ne0);
+            const size_t   q8_row     = ggml_row_size(GGML_TYPE_Q8_0, row_ne0);
+            const uint32_t probe_rows = 4;
+
+            auto make_pattern = [&](uint32_t il, int kind) {
+                std::vector<float> vals(size_t(row_ne0) * probe_rows);
+                for (uint32_t r = 0; r < probe_rows; ++r) {
+                    for (int64_t c = 0; c < row_ne0; ++c) {
+                        vals[size_t(r) * size_t(row_ne0) + size_t(c)] =
+                            0.125f * float(((il * 7 + kind * 13 + r * 3 + c) % 15) - 7);
+                    }
+                }
+                return vals;
+            };
+            auto seed_probe_rows = [&](llama_kv_cache & kv_ref) {
+                ggml_context_ptr vctx(ggml_init({ ggml_tensor_overhead() * 16, nullptr, true }));
+                const llama_kv_cache::slot_info sinfo = { 0, 0, { 0 }, { {} } };
+                for (uint32_t il = 0; il < 2; ++il) {
+                    for (int kind = 0; kind < 2; ++kind) {
+                        const auto pat = make_pattern(il, kind);
+                        std::vector<ggml_fp16_t> raw(pat.size());
+                        ggml_fp32_to_fp16_row(pat.data(), raw.data(), int64_t(pat.size()));
+                        ggml_tensor * t = kind == 0 ? kv_ref.get_k(vctx.get(), il, init_cells, sinfo)
+                                                    : kv_ref.get_v(vctx.get(), il, init_cells, sinfo);
+                        ggml_backend_tensor_set(t, raw.data(), 0, raw.size() * sizeof(ggml_fp16_t));
+                    }
+                }
+            };
+            auto verify_probe_rows = [&](llama_kv_cache & kv_ref, fake_fit_gpu & mock_gpu, float tol) -> bool {
+                bool prev_charge = false;
+                {
+                    std::lock_guard<std::mutex> lk(mock_gpu.alloc_mtx);
+                    prev_charge = mock_gpu.charge_shared_kv_staging;
+                    mock_gpu.charge_shared_kv_staging = false;
+                }
+                bool rows_ok = true;
+                for (uint32_t il = 0; il < 2 && rows_ok; ++il) {
+                    for (int kind = 0; kind < 2; ++kind) {
+                        const auto expect = make_pattern(il, kind);
+                        const auto got    = dequant_layer_to_unrotated_f32(kv_ref, kind, int32_t(il), probe_rows, row_ne0);
+                        if (got.size() != expect.size()) {
+                            rows_ok = false;
+                            break;
+                        }
+                        for (size_t i = 0; i < expect.size(); ++i) {
+                            if (!std::isfinite(got[i]) || std::fabs(got[i] - expect[i]) > tol) {
+                                rows_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                {
+                    std::lock_guard<std::mutex> lk(mock_gpu.alloc_mtx);
+                    mock_gpu.charge_shared_kv_staging = prev_charge;
+                }
+                return rows_ok;
+            };
+
+            // Subcases A (1,025 MiB refusal) and B (1,030 MiB tight-memory conversion + growth)
+            fake_fit_gpu ugpu("FakeUnifiedCudaGrowShared", GGML_BACKEND_DEVICE_TYPE_GPU, 2048 * MiB, 4096 * MiB);
+            ugpu.track_allocations           = true;
+            ugpu.shares_host_memory_override = true;
+            ugpu.commit_granularity_bytes    = 2 * MiB;
+            ugpu.enforce_reserve_on_commit   = true;
+            ugpu.charge_shared_kv_staging    = true;
+
+            auto model = make_model(/*layers=*/2, /*n_head_kv=*/8, /*head_dim_k=*/128, /*head_dim_v=*/128);
+            model->hparams.n_ctx_train = 32768;
+
+            auto kv = std::make_unique<llama_kv_cache>(
+                *model, GGML_TYPE_F16, GGML_TYPE_F16, /*v_trans=*/false, /*offload=*/false,
+                /*unified=*/true, /*kv_size=*/32768, /*n_seq_max=*/2, /*n_pad=*/1,
+                /*n_swa=*/0, LLAMA_SWA_TYPE_NONE, llama_memory_i::layer_filter_cb{}, llama_memory_i::layer_reuse_cb{},
+                "", /*n_grow=*/init_cells, &ugpu.device);
+            auto budget = std::make_shared<llama_kv_spill_budget>();
+            budget->dynamic_q8 = true;
+            budget->host_spill = false;
+            budget->host_buft  = nullptr; // exact production shared-GPU fit_context setting
+            budget->device_limit[&ugpu.device]  = 4096 * MiB;
+            budget->device_shared[&ugpu.device] = true;
+            budget->host_limit                  = 4096 * MiB;
+
+            ok = require(kv->set_kv_spill(budget) && kv->get_size() == init_cells && kv->get_n_layers_quantized() == 0,
+                         "10n-grow-shared: prepared 2-seq unified shared-GPU F16 KV with null host_buft") && ok;
+            seed_probe_rows(*kv);
+
+            const size_t f16_total_bytes = size_t(2) * (f16_row * 2) * init_cells;
+            {
+                std::lock_guard<std::mutex> lk(ugpu.alloc_mtx);
+                ugpu.free_vram               = 1025 * MiB;
+                ugpu.admission_reserve_bytes = 1024 * MiB;
+            }
+            bool threw_a = false;
+            bool grew_a  = true;
+            try {
+                grew_a = kv->grow_cells(32768);
+            } catch (...) {
+                threw_a = true;
+            }
+            ok = require(!threw_a && !grew_a &&
+                         kv->get_size() == init_cells &&
+                         kv->get_n_layers_quantized() == 0 &&
+                         kv->get_n_layers_in_tier(llama_kv_cache::kv_tier::RESIDENT) == 2 &&
+                         kv->get_n_layers_in_tier(llama_kv_cache::kv_tier::HOST) == 0 &&
+                         ugpu.shared_staging_held == 0 &&
+                         budget->device_used[&ugpu.device] == f16_total_bytes &&
+                         budget->host_used == f16_total_bytes &&
+                         budget->total_spilled_layers == 0 &&
+                         verify_probe_rows(*kv, ugpu, 0.0f),
+                         "10n-grow-shared-A: 1025 MiB grow_cells refuses cleanly intact with bit-exact F16 rows") && ok;
+
+            // Subcase B: 1,030 MiB free preserves the exact tight-memory conversion boundary:
+            //   grow_cells(32768) converts both F16 layers cleanly to RESIDENT Q8_0 (+56 MiB - 80 KiB
+            //   net freed, leaving 61.92 MiB above reserve < 72 MiB needed for 32768 Q8 cells), then
+            //   with +12 MiB more headroom grow_cells(32768) completes cleanly with intact Q8_0 rows.
+            {
+                std::lock_guard<std::mutex> lk(ugpu.alloc_mtx);
+                ugpu.free_vram = 1030 * MiB;
+            }
+            const bool grew_b1 = kv->grow_cells(32768);
+            const size_t q8_total_16k = size_t(2) * (q8_row * 2) * init_cells;
+            ok = require(!grew_b1 &&
+                         kv->get_size() == init_cells &&
+                         kv->get_n_layers_quantized() == 2 &&
+                         kv->get_n_layers_in_tier(llama_kv_cache::kv_tier::RESIDENT) == 2 &&
+                         kv->get_n_layers_in_tier(llama_kv_cache::kv_tier::HOST) == 0 &&
+                         ugpu.shared_staging_held == 0 &&
+                         budget->device_used[&ugpu.device] == q8_total_16k &&
+                         budget->host_used == q8_total_16k &&
+                         budget->total_spilled_layers == 0 &&
+                         verify_probe_rows(*kv, ugpu, 0.05f),
+                         "10n-grow-shared-B1: 1030 MiB tight-memory conversion commits both Q8_0 layers cleanly") && ok;
+            {
+                std::lock_guard<std::mutex> lk(ugpu.alloc_mtx);
+                ugpu.free_vram += 12 * MiB;
+            }
+            const bool grew_b2 = kv->grow_cells(32768);
+            const size_t q8_total_32k = size_t(2) * (q8_row * 2) * 32768;
+            ok = require(grew_b2 &&
+                         kv->get_size() == 32768 &&
+                         kv->get_n_layers_quantized() == 2 &&
+                         kv->get_n_layers_in_tier(llama_kv_cache::kv_tier::RESIDENT) == 2 &&
+                         kv->get_n_layers_in_tier(llama_kv_cache::kv_tier::HOST) == 0 &&
+                         budget->device_used[&ugpu.device] == q8_total_32k &&
+                         budget->host_used == q8_total_32k &&
+                         budget->total_spilled_layers == 0 &&
+                         verify_probe_rows(*kv, ugpu, 0.05f),
+                         "10n-grow-shared-B2: subsequent grow_cells(32768) completes cleanly with intact Q8_0 rows") && ok;
+
+            // Subcase C: Headroom unreported + mid-conversion V commit refusal with null host_buft
+            // must preserve live Q8_0 rows in emergency host RAM instead of throwing with cleared stores.
+            fake_fit_gpu ugpu_c("FakeUnifiedCudaGrowEmg", GGML_BACKEND_DEVICE_TYPE_GPU, 2048 * MiB, 4096 * MiB);
+            ugpu_c.track_allocations           = true;
+            ugpu_c.shares_host_memory_override = true;
+            ugpu_c.commit_granularity_bytes    = 2 * MiB;
+            ugpu_c.enforce_reserve_on_commit   = true;
+            ugpu_c.report_admission_headroom   = false;
+
+            auto kv_c = std::make_unique<llama_kv_cache>(
+                *model, GGML_TYPE_F16, GGML_TYPE_F16, /*v_trans=*/false, /*offload=*/false,
+                /*unified=*/true, /*kv_size=*/32768, /*n_seq_max=*/2, /*n_pad=*/1,
+                /*n_swa=*/0, LLAMA_SWA_TYPE_NONE, llama_memory_i::layer_filter_cb{}, llama_memory_i::layer_reuse_cb{},
+                "", /*n_grow=*/init_cells, &ugpu_c.device);
+            auto budget_c = std::make_shared<llama_kv_spill_budget>();
+            budget_c->dynamic_q8 = true;
+            budget_c->host_spill = false;
+            budget_c->host_buft  = nullptr;
+            budget_c->device_limit[&ugpu_c.device]  = 4096 * MiB;
+            budget_c->device_shared[&ugpu_c.device] = true;
+            budget_c->host_limit                    = 4096 * MiB;
+
+            ok = require(kv_c->set_kv_spill(budget_c) && kv_c->get_size() == init_cells,
+                         "10n-grow-shared-C: prepared unreported-headroom shared-GPU F16 KV") && ok;
+            seed_probe_rows(*kv_c);
+
+            // Releasing 64 MiB F16 lifts 984 MiB -> 1,048 MiB (24 MiB above 1,024 MiB reserve):
+            // K Q8_0 commits 18 MiB (leaving 6 MiB), then V Q8_0 needs 18 MiB and fails.
+            {
+                std::lock_guard<std::mutex> lk(ugpu_c.alloc_mtx);
+                ugpu_c.free_vram               = 984 * MiB;
+                ugpu_c.admission_reserve_bytes = 1024 * MiB;
+            }
+            // First refuse the second host store. K alone cannot preserve the layer.
+            // Use a local copy of the buffer type so the CPU backend stays unchanged.
+            {
+                struct host_limit {
+                    ggml_backend_buffer_type_t cpu;
+                    unsigned allocations;
+                } limit{llama_kv_growable_buft(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)), 0};
+                ggml_backend_buffer_type limited = *limit.cpu;
+                limited.context = &limit;
+                limited.iface.alloc_buffer = [](ggml_backend_buffer_type_t buft, size_t bytes) -> ggml_backend_buffer_t {
+                    auto & state = *static_cast<host_limit *>(buft->context);
+                    return ++state.allocations == 1 ? ggml_backend_buft_alloc_buffer(state.cpu, bytes) : nullptr;
+                };
+                budget_c->host_buft = &limited;
+                const bool grew = kv_c->grow_cells(32768);
+                budget_c->host_buft = nullptr;
+                ok = require(!grew && limit.allocations == 2 && kv_c->get_size() == init_cells &&
+                             kv_c->get_n_layers_quantized() == 0 &&
+                             kv_c->get_n_layers_in_tier(llama_kv_cache::kv_tier::RESIDENT) == 2 &&
+                             budget_c->device_used[&ugpu_c.device] == f16_total_bytes &&
+                             budget_c->host_used == f16_total_bytes && budget_c->total_spilled_layers == 0 &&
+                             verify_probe_rows(*kv_c, ugpu_c, 0.0f),
+                             "10n-grow-shared-C: host V refusal preserves both resident F16 stores for retry") && ok;
+            }
+            bool threw_c = false;
+            bool grew_c  = true;
+            try {
+                grew_c = kv_c->grow_cells(32768);
+            } catch (...) {
+                threw_c = true;
+            }
+            const uint32_t res_c   = kv_c->get_n_layers_in_tier(llama_kv_cache::kv_tier::RESIDENT);
+            const uint32_t host_c  = kv_c->get_n_layers_in_tier(llama_kv_cache::kv_tier::HOST);
+            const uint32_t q8_c    = kv_c->get_n_layers_quantized();
+            const uint32_t cells_c = kv_c->get_size();
+            const size_t expect_dev_c  = size_t(res_c) * (q8_c > host_c ? q8_row : f16_row) * 2 * cells_c;
+            const size_t expect_host_c = expect_dev_c + size_t(host_c) * (q8_row * 2) * cells_c;
+            ok = require(!threw_c && grew_c &&
+                         cells_c == 32768 &&
+                         host_c == 1 && res_c == 1 && q8_c == 2 &&
+                         budget_c->total_spilled_layers == host_c &&
+                         budget_c->device_used[&ugpu_c.device] == expect_dev_c &&
+                         budget_c->host_used == expect_host_c &&
+                         verify_probe_rows(*kv_c, ugpu_c, 0.05f),
+                         "10n-grow-shared-C: unreported-headroom V refusal preserves readable Q8_0 in host RAM without throwing") && ok;
         }
 
         // 10n-e2e-1..10n-e2e-3: End-to-end prefill refit on unified-CUDA shared pool (8 attention layers,
