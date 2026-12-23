@@ -13,6 +13,7 @@
 #include "chat.h"
 #include "common.h"
 #include "ggml.h"
+#include "ggml-cpp.h"
 #include "inferssd/chat-templates.h"
 #include "log.h"
 
@@ -1657,7 +1658,7 @@ static void test_convert_responses_to_chatcmpl() {
         assert_equals(std::string("user"), msgs[4].at("role").get<std::string>());
 
         for (const char * path : {"models/templates/unsloth-Qwen3.6-35B-A3B.jinja", "models/templates/google-gemma-4-31B-it.jinja",
-                                  "models/templates/deepseek-ai-DeepSeek-V4.1.jinja", "models/templates/muse-spark.jinja"}) {
+                                  "models/templates/unsloth-DeepSeek-V4.1-Flash-1017.jinja", "models/templates/muse-spark.jinja"}) {
             auto tmpls = read_templates(path);
             common_chat_templates_inputs inputs;
             inputs.messages = common_chat_msgs_parse_oaicompat(msgs);
@@ -1774,7 +1775,7 @@ static void test_responses_system_messages() {
 
     // templates that take one system message at the start render the first turn; Qwen3.6's dropped the third
     // leading developer message and the later one
-    for (const char * path : { "models/templates/Qwen-Qwen3.8-Flash-Next.jinja", "models/templates/bartowski-Qwen3.8-Flash-Next.jinja",
+    for (const char * path : { "models/templates/bartowski-Qwen3.8-Flash-Next.jinja",
                                "models/templates/unsloth-Qwen3.8-Flash-Next.jinja", "models/templates/Qwen3.5-4B.jinja",
                                "models/templates/unsloth-Qwen3.6-35B-A3B.jinja" }) {
         auto tmpls = read_templates(path);
@@ -1857,6 +1858,65 @@ static void test_responses_user_context() {
         const size_t role = prompt.find("<multi_agent_role>Root.</multi_agent_role>");
         assert_equals(true, role != std::string::npos && context < role && role < env);
     }
+
+    // A template that raises on a second system message gets the two as one, joined by a blank line as CC Switch's
+    // Codex proxy sends them. Qwen3.6, which takes two and joins them with a line break itself, renders as before.
+    const auto prompt_of = [&](const char * path, bool multiple_system_messages) {
+        server_chat_params opt{};
+        opt.use_jinja        = true;
+        opt.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+        opt.tmpls            = read_templates(path);
+        opt.reasoning        = common_chat_templates_reasoning(opt.tmpls.get());
+        assert_equals(multiple_system_messages,
+                      common_chat_templates_get_caps(opt.tmpls.get()).at("supports_multiple_system_messages"));
+        json request = body;
+        std::vector<raw_buffer> files;
+        return oaicompat_chat_params_parse(request, opt, files).at("prompt").get<std::string>();
+    };
+    for (const char * path : { "models/templates/Qwen3.5-4B.jinja", "models/templates/bartowski-Qwen3.8-Flash-Next.jinja" }) {
+        const std::string prompt = prompt_of(path, false);
+        assert_equals((size_t)0, prompt.find("<|im_start|>system\n"));
+        assert_equals(std::string::npos, prompt.find("<|im_start|>system", 1));
+        assert_equals(true, prompt.find("You are Codex.\n\n<app-context>\nDisplay mode.</app-context>") != std::string::npos);
+    }
+    const std::string apertus = prompt_of("models/templates/Apertus-8B-Instruct.jinja", false);
+    assert_equals(true, apertus.find("<|system_start|>You are Codex.\n\n<app-context>\nDisplay mode.</app-context>") !=
+                            std::string::npos);
+    assert_equals(true, prompt_of("models/templates/unsloth-Qwen3.6-35B-A3B.jinja", true)
+                                .find("You are Codex.\n<app-context>\nDisplay mode.</app-context>") != std::string::npos);
+
+    // A GGUF can give tool requests a different template. Only the selected one decides whether to join.
+    std::string vocab = "models/ggml-vocab-llama-spm.gguf";
+    if (!std::filesystem::exists(vocab)) {
+        vocab = "../" + vocab;
+    }
+    gguf_context_ptr meta(gguf_init_from_file(vocab.c_str(), { true, nullptr }));
+    assert_equals(true, meta != nullptr);
+    const std::string single = read_file("models/templates/Qwen3.5-4B.jinja");
+    const std::string multiple = read_file("models/templates/unsloth-Qwen3.6-35B-A3B.jinja");
+    for (bool tool_takes_two : { false, true }) {
+        gguf_set_val_str(meta.get(), "tokenizer.chat_template", (tool_takes_two ? single : multiple).c_str());
+        gguf_set_val_str(meta.get(), "tokenizer.chat_template.tool_use", (tool_takes_two ? multiple : single).c_str());
+        auto params = llama_model_default_params();
+        params.vocab_only = true;
+        params.n_gpu_layers = 0;
+        llama_model_ptr model(llama_model_init_from_user(meta.get(), nullptr, nullptr, params));
+        assert_equals(true, model != nullptr);
+        server_chat_params opt{};
+        opt.use_jinja = true;
+        opt.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+        opt.tmpls = common_chat_templates_init(model.get(), "");
+        for (bool with_tools : { false, true }) {
+            json request = body;
+            if (!with_tools) {
+                request.erase("tools");
+            }
+            std::vector<raw_buffer> files;
+            const auto prompt = oaicompat_chat_params_parse(request, opt, files).at("prompt").get<std::string>();
+            const std::string separator = with_tools == tool_takes_two ? "\n" : "\n\n";
+            assert_equals(true, prompt.find("You are Codex." + separator + "<app-context>") != std::string::npos);
+        }
+    }
 }
 
 // Claude Code puts system messages in the conversation too, such as its system reminders after the user's message.
@@ -1906,7 +1966,7 @@ static void test_anthropic_system_messages() {
     }
     assert_equals(std::string("between"), msgs2[6].at("content").get<std::string>());
 
-    for (const char * path : { "models/templates/Qwen-Qwen3.8-Flash-Next.jinja", "models/templates/bartowski-Qwen3.8-Flash-Next.jinja",
+    for (const char * path : { "models/templates/bartowski-Qwen3.8-Flash-Next.jinja",
                                "models/templates/unsloth-Qwen3.8-Flash-Next.jinja", "models/templates/unsloth-Qwen3.6-35B-A3B.jinja" }) {
         auto tmpls = read_templates(path);
         common_chat_templates_inputs inputs;
@@ -1915,6 +1975,143 @@ static void test_anthropic_system_messages() {
         assert_equals(true, prompt.find("<|im_start|>user\nhi<|im_end|>\n<|im_start|>user\n<system-reminder>env</system-reminder><|im_end|>\n") !=
                                 std::string::npos);
     }
+}
+
+// Mistral's templates raise unless a tool call ID is 9 characters long. A longer one keeps its last 9 characters, as
+// vLLM does for Mistral models, in the call and in its result alike, and only in the prompt.
+static void test_long_tool_call_ids() {
+    LOG_DBG("%s\n", __func__);
+
+    const auto call = [](const std::string & id) {
+        common_chat_msg msg;
+        msg.role       = "assistant";
+        msg.tool_calls = { { "special_function", "{\"arg1\": 1}", id } };
+        return msg;
+    };
+    const auto result = [](const std::string & id) {
+        common_chat_msg msg;
+        msg.role         = "tool";
+        msg.tool_name    = "special_function";
+        msg.tool_call_id = id;
+        msg.content      = "ok";
+        return msg;
+    };
+    const auto count = [](const std::string & text, const std::string & part) {
+        size_t n = 0;
+        for (size_t at = text.find(part); at != std::string::npos; at = text.find(part, at + 1)) {
+            ++n;
+        }
+        return n;
+    };
+    for (const char * path : { "models/templates/Mistral-Small-3.2-24B-Instruct-2506.jinja",
+                               "models/templates/mistralai-Mistral-Nemo-Instruct-2407.jinja" }) {
+        auto tmpls = read_templates(path);
+        assert_equals(false, common_chat_templates_get_caps(tmpls.get()).at("supports_long_tool_call_ids"));
+        common_chat_templates_inputs inputs;
+        inputs.tools                 = { special_function_tool };
+        inputs.add_generation_prompt = false;
+        // Claude Code's ID, in the call and in its result
+        inputs.messages = { message_user, call("toolu_01CheckLayoutRead0001"), result("toolu_01CheckLayoutRead0001") };
+        const std::string prompt = common_chat_templates_apply(tmpls.get(), inputs).prompt;
+        assert_equals((size_t)2, count(prompt, "tRead0001"));
+        assert_equals(std::string::npos, prompt.find("toolu_"));
+        assert_equals(std::string("toolu_01CheckLayoutRead0001"), inputs.messages[1].tool_calls[0].id);
+
+        // the next turn renders this one the same
+        inputs.messages.push_back(call("call_00000000000000000002"));
+        inputs.messages.push_back(result("call_00000000000000000002"));
+        const std::string next = common_chat_templates_apply(tmpls.get(), inputs).prompt;
+        assert_equals(prompt, next.substr(0, prompt.size()));
+        assert_equals((size_t)2, count(next, "000000002"));
+
+        // an ID of 9 characters stays, so an ID the model wrote renders as written when the Responses API sends it
+        // back with its prefix
+        inputs.messages = { message_user, call("fc_abcDEF123"), result("fc_abcDEF123") };
+        const std::string sent_back = common_chat_templates_apply(tmpls.get(), inputs).prompt;
+        assert_equals((size_t)2, count(sent_back, "abcDEF123"));
+        assert_equals(std::string::npos, sent_back.find("fc_"));
+    }
+
+    // the model's ID as Mistral Small 3.2 writes it is the one the server returns
+    {
+        auto tmpls = read_templates("models/templates/Mistral-Small-3.2-24B-Instruct-2506.jinja");
+        common_chat_templates_inputs inputs;
+        inputs.tools    = { special_function_tool };
+        inputs.messages = { message_user };
+        const auto rendered = common_chat_templates_apply(tmpls.get(), inputs);
+        common_chat_parser_params params(rendered);
+        params.parser.load(rendered.parser);
+        const auto msg = common_chat_parse("[TOOL_CALLS]special_function[CALL_ID]abcDEF123[ARGS]{\"arg1\": 1}", false, params);
+        assert_equals((size_t)1, msg.tool_calls.size());
+        assert_equals(std::string("abcDEF123"), msg.tool_calls[0].id);
+        inputs.messages = { message_user, call("fc_" + msg.tool_calls[0].id) };
+        inputs.add_generation_prompt = false;
+        assert_equals(true, common_chat_templates_apply(tmpls.get(), inputs).prompt.find(
+                                "[TOOL_CALLS]special_function[CALL_ID]abcDEF123[ARGS]{\"arg1\": 1}") != std::string::npos);
+    }
+
+    // a template that takes any ID renders it as sent
+    {
+        common_chat_templates_ptr tmpls(common_chat_templates_init(nullptr,
+            "{%- for m in messages -%}"
+            "{%- if m.tool_calls -%}{%- for tc in m.tool_calls -%}[{{ tc.id }}:{{ tc.function.name }}]{%- endfor -%}"
+            "{%- elif m.role == 'tool' -%}({{ m.tool_call_id }}:{{ m.content }}){%- else -%}{{ m.content }}{%- endif -%}"
+            "{%- endfor -%}"));
+        assert_equals(true, common_chat_templates_get_caps(tmpls.get()).at("supports_long_tool_call_ids"));
+        common_chat_templates_inputs inputs;
+        inputs.add_generation_prompt = false;
+        inputs.messages = { message_user, call("toolu_01CheckLayoutRead0001"), result("toolu_01CheckLayoutRead0001") };
+        assert_equals(std::string("Hey there![toolu_01CheckLayoutRead0001:special_function](toolu_01CheckLayoutRead0001:ok)"),
+                      common_chat_templates_apply(tmpls.get(), inputs).prompt);
+    }
+}
+
+// Mistral's templates raise unless user and assistant messages alternate. Consecutive user messages become one, as
+// Mistral's tokenizer library makes them, the text of one joined to the next by a blank line.
+static void test_consecutive_user_messages() {
+    LOG_DBG("%s\n", __func__);
+
+    const auto message = [](const char * role, const std::string & text) {
+        common_chat_msg msg;
+        msg.role    = role;
+        msg.content = text;
+        return msg;
+    };
+    for (const char * path : { "models/templates/Mistral-Small-3.2-24B-Instruct-2506.jinja",
+                               "models/templates/mistralai-Mistral-Nemo-Instruct-2407.jinja",
+                               "models/templates/mistralai-Ministral-3-14B-Reasoning-2512.jinja" }) {
+        auto tmpls = read_templates(path);
+        assert_equals(false, common_chat_templates_get_caps(tmpls.get()).at("supports_consecutive_user_messages"));
+        common_chat_templates_inputs inputs;
+        inputs.messages = { message("user", "Read AGENTS.md."), message("user", "Run the tests."),
+                            message("assistant", "Done."), message("user", "Thanks.") };
+        const std::string prompt = common_chat_templates_apply(tmpls.get(), inputs).prompt;
+        assert_equals(true, prompt.find("[INST]Read AGENTS.md.\n\nRun the tests.[/INST]") != std::string::npos);
+        assert_equals(true, prompt.find("[INST]Thanks.[/INST]") != std::string::npos);
+    }
+
+    // a message of parts joins as parts, the blank line opening the next message's text; a template that takes user
+    // messages in a row renders them as sent
+    const std::string body =
+        "{%- set first = m.content[0] -%}<{{ m.role }}>"
+        "{%- if m.content is string -%}{{ m.content }}{%- else -%}{%- for part in m.content -%}{{ part.text }}|{%- endfor -%}{%- endif -%}"
+        "{%- endfor -%}";
+    common_chat_templates_ptr alternating(common_chat_templates_init(nullptr,
+        "{%- for m in messages -%}"
+        "{%- if loop.index0 > 0 and m.role == messages[loop.index0 - 1].role -%}"
+        "{{ raise_exception('Conversation roles must alternate') }}{%- endif -%}" + body));
+    common_chat_templates_ptr any_order(common_chat_templates_init(nullptr, "{%- for m in messages -%}" + body));
+    assert_equals(false, common_chat_templates_get_caps(alternating.get()).at("supports_consecutive_user_messages"));
+    assert_equals(true, common_chat_templates_get_caps(any_order.get()).at("supports_consecutive_user_messages"));
+    common_chat_templates_inputs inputs;
+    inputs.add_generation_prompt = false;
+    common_chat_msg parts = message("user", "");
+    parts.content_parts   = { { "text", "Read AGENTS.md." } };
+    inputs.messages       = { parts, message("user", "Run the tests.") };
+    assert_equals(std::string("<user>Read AGENTS.md.|\n\nRun the tests.|"),
+                  common_chat_templates_apply(alternating.get(), inputs).prompt);
+    assert_equals(std::string("<user>Read AGENTS.md.|<user>Run the tests."),
+                  common_chat_templates_apply(any_order.get(), inputs).prompt);
 }
 
 static void test_muse_spark_peg_parsers(bool detailed_debug) {
@@ -3223,11 +3420,11 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
     // The first and every later system message start with <｜System｜>; the generation prompt ends in <think>
     // (thinking mode) or </think> (chat mode).
     {
-        auto tst = peg_tester("models/templates/deepseek-ai-DeepSeek-V4.1.jinja", detailed_debug);
+        auto tst = peg_tester("models/templates/unsloth-DeepSeek-V4.1-Flash-1017.jinja", detailed_debug);
 
         {
             // Prompts as the official encoder renders them (without the BOS token, which needs a model).
-            auto tmpls = read_templates("models/templates/deepseek-ai-DeepSeek-V4.1.jinja");
+            auto tmpls = read_templates("models/templates/unsloth-DeepSeek-V4.1-Flash-1017.jinja");
             auto without_bos = [](const std::string & prompt) {
                 const std::string bos = "<｜begin▁of▁sentence｜>";
                 return prompt.rfind(bos, 0) == 0 ? prompt.substr(bos.size()) : prompt;
@@ -3289,8 +3486,8 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
 
         // Preserve the server accumulator contract independently of retired templates.
         if (g_template_filter.empty() ||
-                std::string("models/templates/deepseek-ai-DeepSeek-V4.1.jinja").find(g_template_filter) != std::string::npos) {
-            auto tmpls = read_templates("models/templates/deepseek-ai-DeepSeek-V4.1.jinja");
+                std::string("models/templates/unsloth-DeepSeek-V4.1-Flash-1017.jinja").find(g_template_filter) != std::string::npos) {
+            auto tmpls = read_templates("models/templates/unsloth-DeepSeek-V4.1-Flash-1017.jinja");
             common_chat_templates_inputs inputs;
             inputs.messages = { message_user };
             inputs.enable_thinking = true;
@@ -4600,6 +4797,13 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect(message_assist_call)
             .run();
 
+        // Tool with an array param that has no "items" (llama.cpp issue 30781)
+        tst.test(" to=functions.todo_list<|channel|>analysis<|message|>{\"todos\": [\"buy milk\"]}")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .tools({ todo_list })
+            .expect(simple_assist_msg("", "", "todo_list", "{\"todos\": [\"buy milk\"]}"))
+            .run();
+
         // Tool call with recipient in channel header: "<|channel|>analysis to=functions.NAME<|message|>JSON"
         tst.test("<|channel|>analysis to=functions.special_function<|message|>{\"arg1\": 1}")
             .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
@@ -5223,7 +5427,7 @@ static void test_inkling_media_blocks() {
 }
 
 // DeepSeek V4.1 joins the content blocks of a message with two newlines, an image being the block <｜deepseek_image｜>,
-// in the bundled template and in the templates of the unsloth and ISTA-DASLab GGUFs. A message with images gets that
+// in the templates of the unsloth and ISTA-DASLab GGUFs. A message with images gets that
 // layout with the media marker in place of each image (mtmd puts the image there). A message without one keeps its
 // rendering, its text parts joined with one newline.
 static void test_deepseek_v41_media_blocks() {
@@ -5251,8 +5455,7 @@ static void test_deepseek_v41_media_blocks() {
     const std::string expected = "<｜begin▁of▁sentence｜>" + USER + "a\nb<｜Assistant｜></think>ok<｜end▁of▁sentence｜>" +
                                  USER + "Describe\n\n" + M + "\n\n" + M + "\n\nbriefly<｜Assistant｜></think>";
 
-    for (const std::string path : { "models/templates/deepseek-ai-DeepSeek-V4.1.jinja",
-                                    "models/templates/unsloth-DeepSeek-V4.1-Flash-1017.jinja",
+    for (const std::string path : { "models/templates/unsloth-DeepSeek-V4.1-Flash-1017.jinja",
                                     "models/templates/ISTA-DASLab-DeepSeek-V4.1-Flash-1017.jinja" }) {
         auto tmpls = read_templates(path);
         inputs.prompt_only = false;
@@ -5495,7 +5698,7 @@ static void test_prompt_only() {
     const std::vector<template_case> file_cases = {
         { "models/templates/google-gemma-4-31B-it.jinja", true },
         { "models/templates/unsloth-Qwen3.6-35B-A3B.jinja", true },
-        { "models/templates/deepseek-ai-DeepSeek-V4.1.jinja", true },
+        { "models/templates/unsloth-DeepSeek-V4.1-Flash-1017.jinja", true },
         { "models/templates/muse-spark.jinja", true },
         { "models/templates/mistralai-Ministral-3-14B-Reasoning-2512.jinja", false },
         { "models/templates/openai-gpt-oss-120b.jinja", false },
@@ -5583,27 +5786,15 @@ static void test_prompt_only() {
 // and its output to /v1/responses. This catches Jinja errors and unparseable grammars without a model, including
 // regressions on the 524288-character limit in Claude Code's Workflow schema. Skip templates without tool support.
 //
-// The pairs below fail today, each for the reason given, and are to be fixed: each must still fail with its reason,
-// so that another failure does not hide behind it, and a pair that passes must be removed from the list.
+// A pair that fails is listed below with its reason until it is fixed: it must still fail with that reason, so that
+// another failure does not hide behind it, and a pair that passes must be removed from the list.
 struct known_trace_failure {
     const char * template_file;
     const char * client;
     const char * reason;  // a part of the error the pair gives
 };
 
-static const known_trace_failure known_trace_failures[] = {
-    { "Apertus-8B-Instruct.jinja", "Codex CLI", "Invalid message role" },
-    { "CohereForAI-c4ai-command-r-plus-tool_use.jinja", "Claude Code", "Function has no builtins" },
-    { "CohereForAI-c4ai-command-r-plus-tool_use.jinja", "Codex CLI", "Function has no builtins" },
-    { "Mistral-Small-3.2-24B-Instruct-2506.jinja", "Claude Code", "Tool call IDs should be alphanumeric strings with length 9" },
-    { "Mistral-Small-3.2-24B-Instruct-2506.jinja", "Codex CLI", "conversation roles must alternate" },
-    { "Qwen-Qwen3.8-Flash-Next.jinja", "Codex CLI", "System message must be at the beginning" },
-    { "Qwen3.5-4B.jinja", "Codex CLI", "System message must be at the beginning" },
-    { "bartowski-Qwen3.8-Flash-Next.jinja", "Codex CLI", "System message must be at the beginning" },
-    { "mistralai-Ministral-3-14B-Reasoning-2512.jinja", "Codex CLI", "conversation roles must alternate" },
-    { "mistralai-Mistral-Nemo-Instruct-2407.jinja", "Claude Code", "Tool call IDs should be alphanumeric strings with length 9" },
-    { "mistralai-Mistral-Nemo-Instruct-2407.jinja", "Codex CLI", "conversation roles must alternate" },
-};
+static const std::vector<known_trace_failure> known_trace_failures = {};
 
 static void test_bundled_templates_take_client_traces() {
     const auto turn_of = [](const std::string & file, const std::string & turn) {
@@ -5690,7 +5881,7 @@ static void test_bundled_templates_take_client_traces() {
             known += expected != nullptr;
         }
     }
-    if (known != std::size(known_trace_failures)) {
+    if (known != known_trace_failures.size()) {
         throw std::runtime_error("a pair in known_trace_failures names no template with tools in models/templates");
     }
     std::cout << "[chat] Checked " << with_tools << " templates against Claude Code and Codex CLI traces, "
@@ -5778,6 +5969,8 @@ int main(int argc, char ** argv) {
         test_responses_system_messages();
         test_responses_user_context();
         test_anthropic_system_messages();
+        test_long_tool_call_ids();
+        test_consecutive_user_messages();
         test_reka_edge_common_path();
         test_inkling_media_blocks();
         test_deepseek_v41_media_blocks();

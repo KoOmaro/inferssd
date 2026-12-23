@@ -75,6 +75,9 @@ std::map<std::string, bool> caps::to_map() const {
         {"supports_system_role", supports_system_role},
         {"supports_preserve_reasoning", supports_preserve_reasoning},
         {"supports_object_arguments", supports_object_arguments},
+        {"supports_consecutive_user_messages", supports_consecutive_user_messages},
+        {"supports_multiple_system_messages", supports_multiple_system_messages},
+        {"supports_long_tool_call_ids", supports_long_tool_call_ids},
     };
 }
 
@@ -127,7 +130,38 @@ caps caps_get(jinja::program & prog) {
         }
     );
 
+    JJ_DEBUG("%s\n", ">>> Running capability check: consecutive user messages");
+
+    // case: two user messages in a row, which the template raises on while it renders one
+    caps_try_execute(
+        prog,
+        [&]() {
+            // messages
+            return json::array({
+                {
+                    {"role", "user"},
+                    {"content", "User message"}
+                },
+                {
+                    {"role", "user"},
+                    {"content", "Second user message"}
+                },
+            });
+        },
+        [&]() {
+            // tools
+            return json(nullptr);
+        },
+        [&](bool success, value &, value &) {
+            if (result.supports_string_content && !success) {
+                result.supports_consecutive_user_messages = false;
+            }
+        }
+    );
+
     JJ_DEBUG("%s\n", ">>> Running capability check: system prompt");
+
+    bool system_prompt_renders = false;
 
     // case: system prompt support
     caps_try_execute(
@@ -149,81 +183,119 @@ caps caps_get(jinja::program & prog) {
             // tools
             return json::array();
         },
-        [&](bool, value & messages, value &) {
+        [&](bool success, value & messages, value &) {
             auto & content = messages->at(0)->at("content");
             caps_print_stats(content, "messages[0].content");
             if (!content->stats.used) {
                 result.supports_system_role = false;
             }
+            system_prompt_renders = success;
         }
     );
 
-    JJ_DEBUG("%s\n", ">>> Running capability check: single tool with object arguments support");
+    JJ_DEBUG("%s\n", ">>> Running capability check: second system message");
 
-    // case: tools support: single call with object arguments
+    // case: a second system message after the first, which the template raises on while it renders one
     caps_try_execute(
         prog,
         [&]() {
             // messages
             return json::array({
                 {
-                    {"role", "user"},
-                    {"content", "User message"},
+                    {"role", "system"},
+                    {"content", "System message"}
                 },
                 {
-                    {"role", "assistant"},
-                    {"content", ""}, // Some templates expect content to be empty with tool calls
-                    {"tool_calls", json::array({
-                        {
-                            {"id", "call00001"},
-                            {"type", "function"},
-                            {"function", {
-                                {"name", "tool1"},
-                                {"arguments", {
-                                    {"arg", "value"}
-                                }}
-                            }}
-                        }
-                    })}
-                },
-                {
-                    {"role", "tool"},
-                    {"content", "Tool response"},
-                    {"tool_call_id", "call00001"}
-                },
-                {
-                    {"role", "assistant"},
-                    {"content", "The tool response was 'tool response'"}
+                    {"role", "system"},
+                    {"content", "Second system message"}
                 },
                 {
                     {"role", "user"},
-                    {"content", "User message"},
+                    {"content", "User message"}
                 },
             });
         },
         [&]() {
             // tools
-            return json::array({
-                {
-                    {"name", "tool"},
-                    {"type", "function"},
-                    {"function", {
-                        {"name", "tool1"},
-                        {"description", "Tool description"},
-                        {"parameters", {
-                            {"type", "object"},
-                            {"properties", {
-                                {"arg", {
-                                    {"type", "string"},
-                                    {"description", "Arg description"},
-                                }},
-                            }},
-                            {"required", json::array({ "arg" })},
-                        }},
-                    }},
-                },
-            });
+            return json::array();
         },
+        [&](bool success, value &, value &) {
+            if (system_prompt_renders && !success) {
+                result.supports_multiple_system_messages = false;
+            }
+        }
+    );
+
+    // Keep the conversation identical across the argument and ID probes except for the value being tested.
+    const json object_args = {{"arg", "value"}};
+    const json string_args = R"({"arg": "value"})";
+    const auto single_call = [](const char * id, const json & args) {
+        // messages
+        return json::array({
+            {
+                {"role", "user"},
+                {"content", "User message"},
+            },
+            {
+                {"role", "assistant"},
+                {"content", ""}, // Some templates expect content to be empty with tool calls
+                {"tool_calls", json::array({
+                    {
+                        {"id", id},
+                        {"type", "function"},
+                        {"function", {
+                            {"name", "tool1"},
+                            {"arguments", args}
+                        }}
+                    }
+                })}
+            },
+            {
+                {"role", "tool"},
+                {"content", "Tool response"},
+                {"tool_call_id", id}
+            },
+            {
+                {"role", "assistant"},
+                {"content", "The tool response was 'tool response'"}
+            },
+            {
+                {"role", "user"},
+                {"content", "User message"},
+            },
+        });
+    };
+    const auto single_tool = []() {
+        // tools
+        return json::array({
+            {
+                {"name", "tool"},
+                {"type", "function"},
+                {"function", {
+                    {"name", "tool1"},
+                    {"description", "Tool description"},
+                    {"parameters", {
+                        {"type", "object"},
+                        {"properties", {
+                            {"arg", {
+                                {"type", "string"},
+                                {"description", "Arg description"},
+                            }},
+                        }},
+                        {"required", json::array({ "arg" })},
+                    }},
+                }},
+            },
+        });
+    };
+
+    JJ_DEBUG("%s\n", ">>> Running capability check: single tool with object arguments support");
+
+    // case: tools support: single call with object arguments
+    caps_try_execute(
+        prog,
+        [&]() { return single_call("call00001", object_args); },
+        single_tool,
         [&](bool success, value & messages, value & tools) {
             if (!success) {
                 return; // Nothing can be inferred
@@ -236,7 +308,7 @@ caps caps_get(jinja::program & prog) {
                 result.supports_tools = false;
             }
 
-            auto & tool_calls = messages->at(1)->at("tool_calls");;
+            auto & tool_calls = messages->at(1)->at("tool_calls");
             caps_print_stats(tool_calls, "messages[1].tool_calls");
             if (!tool_calls->stats.used) {
                 result.supports_tool_calls = false;
@@ -257,65 +329,8 @@ caps caps_get(jinja::program & prog) {
         // case: tools support: single call with string arguments
         caps_try_execute(
             prog,
-            [&]() {
-                // messages
-                return json::array({
-                    {
-                        {"role", "user"},
-                        {"content", "User message"},
-                    },
-                    {
-                        {"role", "assistant"},
-                        {"content", ""}, // Some templates expect content to be empty with tool calls
-                        {"tool_calls", json::array({
-                            {
-                                {"id", "call00001"},
-                                {"type", "function"},
-                                {"function", {
-                                    {"name", "tool1"},
-                                    {"arguments", R"({"arg": "value"})"}
-                                }}
-                            }
-                        })}
-                    },
-                    {
-                        {"role", "tool"},
-                        {"content", "Tool response"},
-                        {"tool_call_id", "call00001"}
-                    },
-                    {
-                        {"role", "assistant"},
-                        {"content", "The tool response was 'tool response'"}
-                    },
-                    {
-                        {"role", "user"},
-                        {"content", "User message"},
-                    },
-                });
-            },
-            [&]() {
-                // tools
-                return json::array({
-                    {
-                        {"name", "tool"},
-                        {"type", "function"},
-                        {"function", {
-                            {"name", "tool1"},
-                            {"description", "Tool description"},
-                            {"parameters", {
-                                {"type", "object"},
-                                {"properties", {
-                                    {"arg", {
-                                        {"type", "string"},
-                                        {"description", "Arg description"},
-                                    }},
-                                }},
-                                {"required", json::array({ "arg" })},
-                            }},
-                        }},
-                    },
-                });
-            },
+            [&]() { return single_call("call00001", string_args); },
+            single_tool,
             [&](bool success, value & messages, value & tools) {
                 if (!success) {
                     result.supports_tool_calls = false;
@@ -335,6 +350,23 @@ caps caps_get(jinja::program & prog) {
                 if (!tool_calls->stats.used) {
                     result.supports_tool_calls = false;
                     return;
+                }
+            }
+        );
+    }
+
+    if (result.supports_tool_calls) {
+        JJ_DEBUG("%s\n", ">>> Running capability check: tool call ID longer than 9 characters");
+
+        // case: the tool call conversation above with a 10-character ID, which the template raises on while it renders
+        // one of 9 characters
+        caps_try_execute(
+            prog,
+            [&]() { return single_call("call000001", result.supports_object_arguments ? object_args : string_args); },
+            single_tool,
+            [&](bool success, value &, value &) {
+                if (!success) {
+                    result.supports_long_tool_call_ids = false;
                 }
             }
         );

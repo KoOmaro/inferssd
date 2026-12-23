@@ -643,6 +643,10 @@ common_chat_prompt_preset common_chat_get_asr_prompt(const common_chat_templates
     return asr_preset;
 }
 
+const common_chat_template & inferssd::chat::select_template(const common_chat_templates * tmpls, bool has_tools) {
+    return has_tools && tmpls->template_tool_use ? *tmpls->template_tool_use : *tmpls->template_default;
+}
+
 std::string common_chat_templates_source(const struct common_chat_templates * tmpls, const std::string & variant) {
     if (!variant.empty()) {
         if (variant == "tool_use") {
@@ -2018,6 +2022,85 @@ static void system_message_not_supported(json & messages) {
     }
 }
 
+// Mistral's templates raise unless user and assistant messages alternate, and clients send user messages in a row:
+// Codex the project's instructions (AGENTS.md) and the user's words, Claude Code its system reminders. As Mistral's
+// tokenizer library does (InstructRequestNormalizer._aggregate_messages in mistral-common), consecutive user
+// messages become one, the text of one message joined to the next by a blank line.
+static void merge_consecutive_user_messages(json & messages) {
+    const auto parts_of = [](const json & content) {
+        if (content.is_array()) {
+            return content;
+        }
+        json parts = json::array();
+        if (content.is_string() && !content.get_ref<const std::string &>().empty()) {
+            parts.push_back({ { "type", "text" }, { "text", content } });
+        }
+        return parts;
+    };
+    json merged = json::array();
+    for (auto & message : messages) {
+        if (merged.empty() || merged.back().value("role", "") != "user" || message.value("role", "") != "user") {
+            merged.push_back(std::move(message));
+            continue;
+        }
+        json &     content = merged.back()["content"];
+        const json next    = message.contains("content") ? message.at("content") : json();
+        if (!content.is_array() && !next.is_array()) {
+            const std::string first  = content.is_string() ? content.get<std::string>() : "";
+            const std::string second = next.is_string() ? next.get<std::string>() : "";
+            content = first + (first.empty() || second.empty() ? "" : "\n\n") + second;
+            continue;
+        }
+        // a blank line goes before the next message's first part when both it and the part before it are text
+        json parts      = parts_of(content);
+        bool after_text = !parts.empty() && parts.back().value("type", "") == "text";
+        for (json part : parts_of(next)) {
+            if (after_text && part.value("type", "") == "text" && part.contains("text") && part.at("text").is_string()) {
+                part["text"] = "\n\n" + part.at("text").get<std::string>();
+            }
+            after_text = false;
+            parts.push_back(std::move(part));
+        }
+        content = std::move(parts);
+    }
+    messages = std::move(merged);
+}
+
+// Mistral's templates raise unless a tool call ID is 9 characters long. As vLLM does for Mistral models
+// (truncate_tool_call_ids in vllm/tokenizers/mistral.py), a longer ID keeps its last 9 characters, in the assistant's
+// tool calls and in the tool messages alike: a call and its result keep one ID, and a conversation renders the same on
+// every turn. An ID the model wrote renders as written when the client sends it back with a prefix, as the Responses
+// API does ("fc_"). Only the prompt changes: the IDs the server returns are the client's or the model's own.
+static void truncate_tool_call_ids(json & messages) {
+    const auto last_9 = [](json & id) {
+        if (!id.is_string()) {
+            return;
+        }
+        const std::string & text = id.get_ref<const std::string &>();
+        size_t start = text.size();
+        size_t chars = 0;
+        while (start > 0 && chars < 9) {
+            --start;
+            chars += (static_cast<unsigned char>(text[start]) & 0xC0) != 0x80; // counts UTF-8 lead bytes
+        }
+        if (start > 0) {
+            id = text.substr(start);
+        }
+    };
+    for (auto & message : messages) {
+        if (message.contains("tool_calls") && message.at("tool_calls").is_array()) {
+            for (auto & tool_call : message.at("tool_calls")) {
+                if (tool_call.contains("id")) {
+                    last_9(tool_call.at("id"));
+                }
+            }
+        }
+        if (message.contains("tool_call_id")) {
+            last_9(message.at("tool_call_id"));
+        }
+    }
+}
+
 static void requires_non_null_content(json & messages) {
     GGML_ASSERT(messages.is_array());
     for (auto & message : messages) {
@@ -2283,7 +2366,7 @@ static common_chat_specialized_kind common_chat_detect_specialized_template(
     }
 
     // DeepSeek V4.1: the template names its DSML tags with a leading space, as its tool instructions show
-    // (models/templates/deepseek-ai-DeepSeek-V4.1.jinja, the model's own template).
+    // (models/templates/unsloth-DeepSeek-V4.1-Flash-1017.jinja, the template of the model's GGUF).
     if (inferssd::chat::is_deepseek_v41_template(src)) {
         return common_chat_specialized_kind::deepseek_v4_1;
     }
@@ -2366,8 +2449,7 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
                                                             const struct common_chat_templates_inputs & inputs) {
     autoparser::generation_params params;
     params.tools = common_chat_tools_to_json_oaicompat(inputs.tools);
-    const auto & tmpl =
-        params.tools.is_array() && tmpls->template_tool_use ? *tmpls->template_tool_use : *tmpls->template_default;
+    const auto & tmpl = inferssd::chat::select_template(tmpls, !inputs.tools.empty());
     const auto & src        = tmpl.source();
     if (inferssd::chat::is_inkling_template(src)) {
         // renders the media marker parts as text parts, so this call does not come back here
@@ -2410,6 +2492,14 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
 
     if (tmpl.original_caps().supports_object_arguments) {
         workaround::func_args_not_string(params.messages);
+    }
+
+    if (!tmpl.original_caps().supports_consecutive_user_messages) {
+        workaround::merge_consecutive_user_messages(params.messages);
+    }
+
+    if (!tmpl.original_caps().supports_long_tool_call_ids) {
+        workaround::truncate_tool_call_ids(params.messages);
     }
 
     // Derive the generation prefix with the same template kwargs as the real
