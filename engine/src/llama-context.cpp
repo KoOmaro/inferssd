@@ -2543,17 +2543,21 @@ bool llama_context::reclaim_device_homes(size_t bytes) {
     return false;
 }
 
-bool llama_context::prefill_refit_protects_homes(bool prefill, uint32_t pass_tokens) const {
-    const llama_expert_homes * homes = model.expert_homes();
-    const size_t held_bytes = homes ? homes->held_bytes() : 0;
+bool llama_context::prefill_refit_before_evict(bool prefill, uint32_t pass_tokens) const {
+    const llama_expert_homes * ehomes = model.expert_homes();
+    const llama_dense_homes  * dhomes = model.dense_homes();
+    const bool has_protected_state =
+        (ehomes && ehomes->held_bytes() > 0) ||
+        (dhomes && dhomes->held_bytes() > 0) ||
+        (memory && kv_spill_budget != nullptr);
     const uint32_t tokens = pass_tokens > 0 ? std::min(cparams.n_ubatch, pass_tokens) : cparams.n_ubatch;
-    return llama_prefill_refit_protects_homes(
+    return llama_prefill_refit_before_evict(
         prefill,
         cpu_prefill_actual_shape_active,
         cpu_prefill_reserve_pending,
         cparams.causal_attn,
         tokens,
-        held_bytes);
+        has_protected_state);
 }
 
 uint64_t llama_context::prefill_reclaimable_tier_bytes(ggml_backend_dev_t dev) const {
@@ -2830,7 +2834,7 @@ void llama_context::sched_reserve() {
 
     auto reserve_with_recovery = [&](uint32_t nt, uint32_t ns, uint32_t no, bool split_only, size_t * sizes) -> ggml_cgraph * {
         const bool refit_before_evict = nt > ns && !cpu_sink_decode_active &&
-            prefill_refit_protects_homes(true, nt);
+            prefill_refit_before_evict(true, nt);
         auto * gf = graph_reserve(nt, ns, no, mctx.get(), split_only, sizes);
         bool trimmed_graph_caches = false;
         while (!gf && !model.hparams.no_alloc) {
@@ -2902,7 +2906,7 @@ void llama_context::sched_reserve() {
             }
             if (refit_before_evict) {
                 // Prefer shrinking an oversized prompt ubatch via prefill_refit() over evicting
-                // GPU-homed expert layers or spilling resident KV layers.
+                // homed expert or dense layers or spilling resident KV layers.
                 break;
             }
             llama_expert_homes * ehomes = model.expert_homes();
@@ -6846,7 +6850,7 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
         record_sched_failure(sched_info, nullptr);
         return false;
     }
-    const bool refit_before_evict = prefill_refit_protects_homes(prefill, pass_tokens) ||
+    const bool refit_before_evict = prefill_refit_before_evict(prefill, pass_tokens) ||
         kv_pinned_tuner_reserving_alt;
     struct reserve_guard {
         bool & active;
@@ -7967,8 +7971,19 @@ bool llama_prefill_refit_protects_homes(
         bool causal_attn,
         uint32_t ubatch_tokens,
         size_t held_expert_bytes) {
+    return llama_prefill_refit_before_evict(
+        prefill, actual_shape_active, reserve_pending, causal_attn, ubatch_tokens, held_expert_bytes > 0);
+}
+
+bool llama_prefill_refit_before_evict(
+        bool prefill,
+        bool actual_shape_active,
+        bool reserve_pending,
+        bool causal_attn,
+        uint32_t ubatch_tokens,
+        bool has_protected_state) {
     return prefill && actual_shape_active && reserve_pending && causal_attn &&
-        held_expert_bytes > 0 && ubatch_tokens > LLAMA_PREFILL_REFIT_HOMES_FLOOR;
+        has_protected_state && ubatch_tokens > LLAMA_PREFILL_REFIT_HOMES_FLOOR;
 }
 
 static void llama_set_spilled_kv_cpu_decode_log_costs(
