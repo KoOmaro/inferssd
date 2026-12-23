@@ -35,7 +35,12 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data(
         uint32_t & hp_ngl,
         uint32_t & hp_n_ctx_train,
         uint32_t & hp_n_expert,
-        ggml_log_level log_level, const std::string & mtp_path = {}) {
+        ggml_log_level log_level,
+        const std::string & mtp_path = {},
+        bool ssd_auto_ctx = false,
+        uint32_t ssd_n_ctx_min = 0,
+        uint32_t * out_probe_ctx = nullptr,
+        bool * out_probe_can_grow = nullptr) {
     struct user_data_t {
         struct {
             ggml_log_callback callback;
@@ -71,6 +76,24 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data(
     // allocate its expert caches. Those are created once, after placement is chosen.
     llama_context_params probe_context = *cparams;
     probe_context.ssd_options = nullptr;
+    bool probe_can_grow = false;
+    if (ssd_auto_ctx) {
+        // Live single-sequence SSD contexts with n_ctx == 0 delegate context sizing to
+        // llama_context::fit_context(). Query the model's memory module at intended capacity so
+        // growable caches probe their initial resident grow chunk (8,192 cells), while fixed
+        // caches (e.g. transposed V with -fa off) account for the full capacity live fit_context()
+        // can commit up front (up to 32,768 cells).
+        const uint32_t probe_n_ctx = llama_ssd_fit_probe_n_ctx(model, &probe_context, ssd_n_ctx_min, &probe_can_grow);
+        if (probe_n_ctx > 0) {
+            probe_context.n_ctx = probe_n_ctx;
+        }
+    }
+    if (out_probe_ctx) {
+        *out_probe_ctx = probe_context.n_ctx;
+    }
+    if (out_probe_can_grow) {
+        *out_probe_can_grow = probe_can_grow;
+    }
     llama_context * ctx = llama_init_from_model(model, probe_context);
     if (ctx == nullptr) {
         llama_model_free(model);
@@ -139,8 +162,9 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data(
 
     hp_ngl         = llama_model_n_layer(model);
     hp_n_ctx_train = llama_model_n_ctx_train(model);
+    const uint32_t raw_n_expert = llama_model_n_expert(model);
     // Routed experts have already been placed in CPU buffers for SSD execution.
-    hp_n_expert    = mparams_copy.defer_experts && cparams->ssd_options ? 0 : llama_model_n_expert(model);
+    hp_n_expert    = mparams_copy.defer_experts && cparams->ssd_options ? 0 : raw_n_expert;
 
     common_memory_breakdown_print(ctx);
 
@@ -167,10 +191,26 @@ static void common_params_fit_impl(
     uint32_t hp_nct = 0; // hparams.n_ctx_train
     uint32_t hp_nex = 0; // hparams.n_expert
 
+    // Single-sequence SSD contexts with n_ctx == 0 delegate context sizing to
+    // llama_context::fit_context() (multi-sequence contexts allocate fixed KV caches up front
+    // without fit_context()). Probe the starting KV footprint while preserving cparams->n_ctx == 0.
+    const bool ssd_auto_ctx = cparams->ssd_options != nullptr &&
+                              cparams->n_ctx == 0 &&
+                              cparams->n_seq_max == 1;
+    llama_context_params fit_cparams = *cparams;
+    uint32_t ssd_probe_ctx = 0;
+    bool     ssd_probe_can_grow = false;
+
     // step 1: get data for default parameters and check whether any changes are necessary in the first place
+    // Note: when mparams->ssd_homes is set on a streaming GPU, common_get_device_memory_data already
+    // places eligible repeating MUL_MAT weights on CPU (matching llama_dense_homes), so step 1 keeps
+    // all layers eligible whenever non-homed weights + KV + compute fit, and still lets the fitter
+    // adjust placement when fixed allocations (such as a large explicit context) exceed VRAM.
 
     LOG_INF("%s: getting device memory data for initial parameters:\n", __func__);
-    const dmds_t dmds_full = common_get_device_memory_data(paths_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level, mtp_path);
+    const dmds_t dmds_full = common_get_device_memory_data(
+        paths_model, mparams, &fit_cparams, devs, hp_ngl, hp_nct, hp_nex, log_level, mtp_path,
+        ssd_auto_ctx, n_ctx_min, &ssd_probe_ctx, &ssd_probe_can_grow);
     const size_t nd = devs.size(); // number of devices
 
     std::vector<int64_t> margins; // this function uses int64_t rather than size_t for memory sizes to more conveniently handle deficits
@@ -283,7 +323,10 @@ static void common_params_fit_impl(
                     "%s: cannot meet free memory targets on all devices, need to use %" PRId64 " MiB less in total\n",
                     __func__, -global_surplus/MiB);
             }
-            if (cparams->n_ctx == 0) {
+            if (ssd_auto_ctx) {
+                LOG_INF("%s: keeping automatic SSD context (n_ctx = 0, %s KV probed at %" PRIu32 ") -> no context reduction\n",
+                    __func__, ssd_probe_can_grow ? "growing" : "fixed", ssd_probe_ctx);
+            } else if (cparams->n_ctx == 0) {
                 if (hp_nct > n_ctx_min) {
                     int64_t sum_used_target = sum_free;
                     if (nd == 0) {
@@ -304,8 +347,9 @@ static void common_params_fit_impl(
                     }
 
                     int64_t sum_projected_used_min_ctx = 0;
-                    cparams->n_ctx = n_ctx_min;
-                    const dmds_t dmds_min_ctx = common_get_device_memory_data(paths_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level, mtp_path);
+                    fit_cparams.n_ctx = n_ctx_min;
+                    cparams->n_ctx    = n_ctx_min;
+                    const dmds_t dmds_min_ctx = common_get_device_memory_data(paths_model, mparams, &fit_cparams, devs, hp_ngl, hp_nct, hp_nex, log_level, mtp_path);
                     if (nd == 0) {
                         sum_projected_used_min_ctx = dmds_min_ctx.back().mb.total();
                     } else {
@@ -318,6 +362,7 @@ static void common_params_fit_impl(
                         cparams->n_ctx += (hp_nct - n_ctx_min) * (sum_used_target - sum_projected_used_min_ctx)
                             / (sum_projected_used - sum_projected_used_min_ctx);
                         cparams->n_ctx = std::max(cparams->n_ctx - cparams->n_ctx % 256, n_ctx_min); // round down context for CUDA backend
+                        fit_cparams.n_ctx = cparams->n_ctx;
 
                         const int64_t bytes_per_ctx = (sum_projected_used - sum_projected_used_min_ctx) / (hp_nct - n_ctx_min);
                         const int64_t memory_reduction = (hp_nct - cparams->n_ctx) * bytes_per_ctx;
@@ -484,7 +529,8 @@ static void common_params_fit_impl(
         set_ngl_tensor_split_tbo(ngl_per_device, overflow_bufts, mparams_copy);
 
         const dmds_t dmd_nl = common_get_device_memory_data(
-            paths_model, &mparams_copy, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level, mtp_path);
+            paths_model, &mparams_copy, &fit_cparams, devs, hp_ngl, hp_nct, hp_nex, log_level, mtp_path,
+            ssd_auto_ctx, n_ctx_min);
 
         LOG_INF("%s: memory for test allocation by device:\n", func_name);
         for (size_t id = 0; id < nd; id++) {
@@ -512,7 +558,8 @@ static void common_params_fit_impl(
 
         LOG_INF("%s: getting device memory data with all MoE tensors moved to system memory:\n", __func__);
         const dmds_t dmds_cpu_moe = common_get_device_memory_data(
-            paths_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level, mtp_path);
+            paths_model, mparams, &fit_cparams, devs, hp_ngl, hp_nct, hp_nex, log_level, mtp_path,
+            ssd_auto_ctx, n_ctx_min);
 
         for (size_t id = 0; id < nd; id++) {
             global_surplus_cpu_moe += dmds_cpu_moe[id].free;

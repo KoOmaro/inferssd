@@ -4,6 +4,7 @@
 #include "llama-kv-working-set.h"
 
 #include "llama-impl.h"
+#include "llama-ext.h"
 #include "llama-io.h"
 #include "llama-model.h"
 #include "llama-context.h"
