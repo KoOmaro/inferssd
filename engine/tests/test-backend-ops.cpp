@@ -6780,6 +6780,19 @@ struct test_lightning_indexer : public test_case {
     test_lightning_indexer(int64_t hsk = 128, int64_t nh = 64, int64_t kv = 256, int64_t nb = 128, int64_t ns = 1, int64_t nm = 1, ggml_type type_K = GGML_TYPE_F16)
         : hsk(hsk), nh(nh), kv(kv), nb(nb), ns(ns), nm(nm), type_K(type_K) {}
 
+    double err(const float * a, const float * b, size_t n) override {
+        // The comparator already checked infinity positions and signs. Exclude masked scores
+        // from NMSE so that (-inf) - (-inf) cannot hide errors in the visible scores.
+        std::vector<float> visible_a, visible_b;
+        for (size_t i = 0; i < n; ++i) {
+            if (!isinf_or_max(a[i])) {
+                visible_a.push_back(a[i]);
+                visible_b.push_back(b[i]);
+            }
+        }
+        return visible_a.empty() ? 0.0 : nmse(visible_a.data(), visible_b.data(), visible_a.size());
+    }
+
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hsk, nh, nb, ns);
         ggml_set_param(q);
@@ -6807,6 +6820,14 @@ struct test_lightning_indexer : public test_case {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
             if (strcmp(t->name, "m") == 0) {
                 init_tensor_kq_mask(t);
+                if ((nb == 8 || nb == 12) && kv >= 36) {
+                    // The random mask generates no blocks on these small fixtures. Mask one whole
+                    // 32-key tile and one thread's four keys in the next tile of the first mask.
+                    const std::vector<ggml_fp16_t> masked(36, ggml_fp32_to_fp16(-INFINITY));
+                    for (int64_t row = 0; row < nb; ++row) {
+                        ggml_backend_tensor_set(t, masked.data(), row * t->nb[1], masked.size() * sizeof(ggml_fp16_t));
+                    }
+                }
             } else {
                 init_tensor_uniform(t);
             }
@@ -10863,6 +10884,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_lightning_indexer(64,  16, 65, 32, 1, 1, GGML_TYPE_Q8_0));
     test_cases.emplace_back(new test_lightning_indexer(256, 16, 65,  7, 1, 1, GGML_TYPE_F16));
     test_cases.emplace_back(new test_lightning_indexer(128, 32, 65,  7, 2, 1, GGML_TYPE_BF16));
+    // Small-batch TILE_Q=8 coverage: exact single tile (nb=8) and partial second tile (nb=12), multi-stream & all K types
+    for (ggml_type type_k : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0}) {
+        test_cases.emplace_back(new test_lightning_indexer(128, 32, 65,  8, 2, 1, type_k));
+        test_cases.emplace_back(new test_lightning_indexer(128, 32, 65, 12, 2, 2, type_k));
+    }
     // GGML_OP_LIGHTNING_INDEXER_SELECT (internally tiled indexer + top-k + sparse index output)
     for (ggml_type type_K : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0 }) {
         // Qwen4 QSA layout: USE_SCORE, uniform per-tile weights, blocks + extra, prefix vis, multi-tile with 64-row alignment and uneven tail
