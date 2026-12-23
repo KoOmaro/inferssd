@@ -1769,6 +1769,12 @@ target_include_directories(test-growable-graph PRIVATE ${PROJECT_SOURCE_DIR}/ggm
 set_tests_properties(test-growable-graph PROPERTIES LABELS unit)
 inferssd_ci_test(test-growable-graph test-growable-graph)
 
+if (GGML_METAL)
+    llama_build_and_test(test-rms-norm-scale-fusion.cpp)
+    set_tests_properties(test-rms-norm-scale-fusion PROPERTIES RUN_SERIAL TRUE)
+    inferssd_ci_test(test-rms-norm-scale-fusion test-rms-norm-scale-fusion)
+endif()
+
 llama_build(export-graph-ops.cpp)
 target_include_directories(export-graph-ops PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
 if (TARGET gguf-model-data)
