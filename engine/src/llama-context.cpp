@@ -5248,21 +5248,7 @@ void llama_context::set_warmup(bool value) {
 }
 
 static bool samplers_are_token_only(const std::map<llama_seq_id, llama_sampler *> & samplers) {
-    if (samplers.empty()) {
-        return false;
-    }
-    for (const auto & entry : samplers) {
-        llama_sampler * smpl = entry.second;
-        if (!smpl || llama_sampler_chain_n(smpl) != 1) {
-            return false;
-        }
-        const llama_sampler * elem = llama_sampler_chain_get(smpl, 0);
-        const char * name = elem ? llama_sampler_name(elem) : nullptr;
-        if (!name || std::strcmp(name, "+greedy") != 0) {
-            return false;
-        }
-    }
-    return true;
+    return llama_samplers_are_pure_greedy(samplers);
 }
 
 static bool samplers_are_empty_or_token_only(const std::map<llama_seq_id, llama_sampler *> & samplers) {
@@ -6145,7 +6131,7 @@ int llama_context::decode_batch(const llama_batch & batch_inp, bool & refit_pass
 
     // when computing embeddings, all tokens are output
     const bool output_all   = cparams.embeddings;
-    const bool has_samplers = !sampling.samplers.empty();
+    const bool has_samplers = !mtp_draft && !sampling.samplers.empty();
 
     const uint32_t n_seq_max = cparams.kv_unified ? LLAMA_MAX_SEQ : cparams.n_seq_max;
 
@@ -6162,12 +6148,13 @@ int llama_context::decode_batch(const llama_batch & batch_inp, bool & refit_pass
 
             for (int32_t s = 0; s < ns; ++s) {
                 const llama_seq_id seq_id = batch_inp.seq_id ? batch_inp.seq_id[i][s] : 0;
-                if (sampling.samplers.find(seq_id) == sampling.samplers.end()) {
+                const auto it_smpl = sampling.samplers.find(seq_id);
+                if (it_smpl == sampling.samplers.end()) {
                     continue;
                 }
 
                 seq_output_count[seq_id]++;
-                if (seq_output_count[seq_id] > 1) {
+                if (seq_output_count[seq_id] > 1 && !llama_sampler_is_pure_greedy(it_smpl->second)) {
                     LLAMA_LOG_ERROR("%s: backend sampling requires at most one output token per sequence (seq_id %d had %d)\n",
                             __func__, seq_id, seq_output_count[seq_id]);
                     return -1;
@@ -6736,7 +6723,7 @@ int llama_context::decode_batch(const llama_batch & batch_inp, bool & refit_pass
             }
 
             // extract logits
-            if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
+            if (logits.data && t_logits && n_outputs > 0 && ((mtp_draft && !t_argmax) || needs_raw_logits(ubatch, sampling.samplers))) {
                 ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
                 GGML_ASSERT(backend_res != nullptr);
                 GGML_ASSERT(logits.data != nullptr);
@@ -6839,6 +6826,48 @@ int llama_context::decode_batch(const llama_batch & batch_inp, bool & refit_pass
             }
 
             // Copy backend sampling output if this ubatch produced any sampling tensors.
+            if (has_samplers && res->t_sampled_all != nullptr && n_outputs > 0) {
+                ggml_backend_t backend_s = ggml_backend_sched_get_tensor_backend(sched.get(), res->t_sampled_all);
+                GGML_ASSERT(backend_s != nullptr);
+                GGML_ASSERT(sampling.sampled.has_data());
+                GGML_ASSERT(n_outputs_prev + n_outputs <= (int64_t) sampling.sampled.size);
+                if (!needs_raw_logits(ubatch, sampling.samplers) && samplers_are_token_only(sampling.samplers)) {
+                    ggml_backend_tensor_get_async(
+                        backend_s, res->t_sampled_all, sampling.sampled.data + n_outputs_prev,
+                        0, n_outputs * sizeof(llama_token));
+                } else {
+                    // A shared row has one sampler, keyed by its first sequence just as in
+                    // build_sampling() and build_seq_to_output_row(). Copy only greedy runs.
+                    std::fill_n(sampling.sampled.data + n_outputs_prev, n_outputs, LLAMA_TOKEN_NULL);
+                    int32_t out_row = 0;
+                    int32_t run_begin = -1;
+                    auto flush_run = [&](int32_t run_end) {
+                        if (run_begin >= 0 && run_end > run_begin) {
+                            ggml_backend_tensor_get_async(
+                                backend_s, res->t_sampled_all,
+                                sampling.sampled.data + n_outputs_prev + run_begin,
+                                (size_t) run_begin * sizeof(llama_token),
+                                (size_t) (run_end - run_begin) * sizeof(llama_token));
+                        }
+                        run_begin = -1;
+                    };
+                    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                        if (!ubatch.output[i]) {
+                            continue;
+                        }
+                        const auto it = sampling.samplers.find(ubatch.seq_id[i][0]);
+                        if (it != sampling.samplers.end() && llama_sampler_is_pure_greedy(it->second)) {
+                            if (run_begin < 0) {
+                                run_begin = out_row;
+                            }
+                        } else {
+                            flush_run(out_row);
+                        }
+                        ++out_row;
+                    }
+                    flush_run(out_row);
+                }
+            }
             if (has_samplers && (!res->t_sampled.empty() || !res->t_sampled_probs.empty() || !res->t_sampled_logits.empty())) {
                 const auto seq_to_output_row = build_seq_to_output_row(ubatch, n_outputs_prev);
                 const auto stride = n_vocab;
@@ -8926,7 +8955,7 @@ llm_graph_params llama_context::graph_params(
         /*.loras       =*/ loras.get(),
         /*.mctx        =*/ mctx,
         /*.cross       =*/ &cross,
-        /*.samplers    =*/ sampling.samplers,
+        /*.samplers    =*/ gtype == LLM_GRAPH_TYPE_DECODER_MTP ? decltype(sampling.samplers){} : sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
         /*.cpu_sink_decode =*/ cpu_sink_enabled && cpu_sink_decode_active,
         /*.cpu_sink_prefill =*/ cpu_sink_enabled && !cpu_sink_decode_active,
