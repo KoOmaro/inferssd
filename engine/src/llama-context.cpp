@@ -441,13 +441,44 @@ llama_context::llama_context(
         }
 
         if (ssd_runtime) {
-            for (const auto & backend : backends) { ssd_runtime->attach_backend(backend.get(), model.split_mode()); }
-            // A model without routed experts streams the layers it keeps in host memory to the GPU; one with them
-            // keeps the scheduler's own rule for any weight there, as before.
-            ssd_runtime->stream.set_streaming(model.hparams.n_expert == 0);
+            auto is_gpu_dev = [](ggml_backend_dev_t dev) {
+                if (!dev) { return false; }
+                const auto t = ggml_backend_dev_type(dev);
+                return t == GGML_BACKEND_DEVICE_TYPE_GPU || t == GGML_BACKEND_DEVICE_TYPE_IGPU;
+            };
+            size_t n_gpu_backends = 0;
+            for (const auto & backend : backends) {
+                if (is_gpu_dev(ggml_backend_get_device(backend.get()))) {
+                    ++n_gpu_backends;
+                }
+            }
+            const llama_dense_homes * homes = model.dense_homes();
+            const bool has_homes = homes != nullptr && !homes->empty();
+            // A single-GPU model without routed experts streams host-resident matrices to that GPU
+            // (via llama_dense_homes or host-resident weights). Multi-GPU dense splits keep resident
+            // weights across cards without single-GPU weight streaming, while still registering every
+            // GPU with the host ledger and per-device VRAM reserve.
+            const bool dense_streaming = model.hparams.n_expert == 0 && (n_gpu_backends <= 1 || has_homes);
+            ggml_backend_dev_t stream_dev = has_homes ? homes->device() : nullptr;
+            if (dense_streaming && stream_dev) {
+                for (const auto & backend : backends) {
+                    if (ggml_backend_get_device(backend.get()) == stream_dev) {
+                        ssd_runtime->attach_backend(backend.get(), model.split_mode(), /*dense_streaming=*/true);
+                    }
+                }
+                for (const auto & backend : backends) {
+                    if (ggml_backend_get_device(backend.get()) != stream_dev) {
+                        ssd_runtime->attach_backend(backend.get(), model.split_mode(), /*dense_streaming=*/false);
+                    }
+                }
+            } else {
+                for (const auto & backend : backends) {
+                    ssd_runtime->attach_backend(backend.get(), model.split_mode(), dense_streaming);
+                }
+            }
+            ssd_runtime->stream.set_streaming(dense_streaming);
             // the model files its homed layers are mapped from: a streamed layer without a pinned copy is read from
             // the drive, around the page cache
-            const llama_dense_homes * homes = model.dense_homes();
             if (homes && ssd_runtime->services.gpu_transport && !homes->files().empty()) {
                 std::vector<ssd::gpu::stream_file> files;
                 for (const auto & file : homes->files()) {

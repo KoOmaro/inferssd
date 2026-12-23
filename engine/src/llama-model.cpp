@@ -5461,6 +5461,44 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
     // assign the output layer
     pimpl->dev_output = get_layer_buft_list(n_layer);
 
+    // llama_dense_homes streams matrices for a single GPU. When the model spans multiple
+    // GPUs (including output-only splits such as --tensor-split 4,1, MTP layers, or row
+    // splits across cards), keep the explicit split directly instead of single-GPU homing.
+    if (ml.home_layer_matrices) {
+        auto is_gpu_dev = [](ggml_backend_dev_t d) {
+            if (!d) { return false; }
+            const auto t = ggml_backend_dev_type(d);
+            return t == GGML_BACKEND_DEVICE_TYPE_GPU || t == GGML_BACKEND_DEVICE_TYPE_IGPU;
+        };
+        size_t n_gpu_devices = 0;
+        for (const auto & d : devices) {
+            if (is_gpu_dev(d.dev)) {
+                ++n_gpu_devices;
+            }
+        }
+        ggml_backend_dev_t homed_gpu = nullptr;
+        bool multi_gpu_dense = split_mode == LLAMA_SPLIT_MODE_ROW && n_gpu_devices > 1;
+        auto observe_dev = [&](ggml_backend_dev_t d) {
+            if (multi_gpu_dense || !is_gpu_dev(d)) {
+                return;
+            }
+            if (!homed_gpu) {
+                homed_gpu = d;
+            } else if (homed_gpu != d) {
+                multi_gpu_dense = true;
+            }
+        };
+        observe_dev(pimpl->dev_input.dev);
+        for (const auto & layer : pimpl->dev_layer) {
+            observe_dev(layer.dev);
+        }
+        observe_dev(pimpl->dev_output.dev);
+        if (multi_gpu_dense) {
+            LLAMA_LOG_INFO("%s: dense layer homing targets a single GPU; keeping multi-GPU layer placement\n", __func__);
+            ml.home_layer_matrices = false;
+        }
+    }
+
     bool defer_expert_mmap = ml.should_defer_expert_mmaps();
     LLAMA_LOG_INFO("%s: defer expert mmap probe: defer_experts=%d use_mmap=%d expert_ranges=%zu dense=%.2f GiB deferred=%.2f GiB active=%d\n",
             __func__,

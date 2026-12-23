@@ -180,7 +180,7 @@ llama_ssd_context::llama_ssd_context(const llama_ssd_options & options, const st
     services.gpu_reserve_bytes = static_cast<size_t>(*reserve_mib) * mib;
 }
 
-void llama_ssd_context::attach_backend(ggml_backend_t backend, llama_split_mode mode) {
+void llama_ssd_context::attach_backend(ggml_backend_t backend, llama_split_mode mode, bool dense_streaming) {
     const auto dev = ggml_backend_get_device(backend);
     // The host ledger reads the video memory of the discrete GPUs the context allocates on, not of every one in the
     // machine (gpu_set). An integrated GPU's memory is host memory, which the ledger reads as such.
@@ -219,8 +219,11 @@ void llama_ssd_context::attach_backend(ggml_backend_t backend, llama_split_mode 
     auto * bound = &services;
     auto * owned_transport = &gpu_transport;
     if (services.gpu) {
-        if (!sources.resolve) { throw std::runtime_error("dense SSD weight streaming supports one GPU per context"); }
-        if (mode != LLAMA_SPLIT_MODE_LAYER || provider != services.gpu || !transport ||
+        if (!sources.resolve) {
+            if (dense_streaming) {
+                throw std::runtime_error("dense SSD weight streaming supports one GPU per context");
+            }
+        } else if (mode != LLAMA_SPLIT_MODE_LAYER || provider != services.gpu || !transport ||
                 provider->device_is_unified(device) || provider->device_is_unified(services.gpu_device)) {
             throw std::runtime_error("multiple SSD expert executors require discrete GPUs of one backend and layer split");
         }
@@ -249,7 +252,9 @@ void llama_ssd_context::attach_backend(ggml_backend_t backend, llama_split_mode 
     bound->gpu_ungated_relu_sqr_decode = provider->residency && ungated_decode && ungated_decode(dev);
     char error[512] {};
     // The transport streams the weights the context keeps in host memory to the GPU, with routed experts or without.
-    if (transport) {
+    // Resident multi-GPU dense splits keep weights across cards without creating a streaming transport, while still
+    // attaching per-device runtime services so each backend registers and cleans up its VRAM allocation reserve.
+    if (transport && (sources.resolve || dense_streaming)) {
         *owned_transport = std::unique_ptr<void, llama_ssd_source_delete>(
             transport->create(bound, device, error, sizeof(error)),
             llama_ssd_source_delete{transport->destroy});
