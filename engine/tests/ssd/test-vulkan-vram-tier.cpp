@@ -1376,10 +1376,24 @@ int main() {
             // Transition to decode to grow the elastic tier down to safety_mib with reclaimer disarmed.
             if (provider->elastic->phase_complete(rtier, 1, err, sizeof(err))) { fail(err); }
 
+            ggml_backend_reg_t vk_reg = ggml_backend_dev_backend_reg(device);
+            auto get_headroom = vk_reg
+                ? reinterpret_cast<ggml_backend_dev_get_admission_headroom_fn>(
+                      ggml_backend_reg_get_proc_address(vk_reg, GGML_BACKEND_DEV_GET_ADMISSION_HEADROOM_PROC_NAME))
+                : nullptr;
+            auto query_heap_free = [&]() -> size_t {
+                size_t free_b = 0, overage_b = 0;
+                if (get_headroom && get_headroom(device, &free_b, &overage_b)) {
+                    return free_b;
+                }
+                size_t total_b = 0;
+                ggml_backend_dev_memory(device, &free_b, &total_b);
+                return free_b;
+            };
+
             int slots_before = 0;
             if (provider->elastic->preload_slots(rtier, &slots_before, err, sizeof(err))) { fail(err); }
-            size_t free_after_grow = 0, total_after_grow = 0;
-            ggml_backend_dev_memory(device, &free_after_grow, &total_after_grow);
+            const size_t free_after_grow = query_heap_free();
 
             // Exceed free_after_grow by 512 MiB (> 1 elastic block of ~408 MiB) so reclaiming
             // frees at least 2 blocks and subsequent decode regrowth stays well above safety_mib.
@@ -1430,7 +1444,518 @@ int main() {
                 std::printf("  PASS proactive_budget_reclaim (probe=%.0f MiB, free_before=%.0f MiB, slots %d -> %d -> %d)\n",
                     probe_bytes / 1048576.0, free_after_grow / 1048576.0, slots_before, slots_after, slots_regrown);
             }
+
+            // 11d: Sub-free allocation violating prefill headroom (Issue #804 & F10):
+            // Sizes the probe directly against the selected DEVICE_LOCAL heap so the allocation
+            // has zero raw deficit on that heap (excluding any secondary BAR aperture) yet would
+            // drain it below watermark_low_mib (256 MiB) unless elastic blocks are reclaimed.
+            // Checks both:
+            //   1. Immediate shrink during allocation covers the shortfall WITHOUT over-reclaiming
+            //      past the blocks needed (catches budget-coupled lag loops such as RADV BO cache).
+            //   2. Separate phase_complete(false) boundary calls with no new allocation do NOT
+            //      reclaim additional blocks even if reported free space remains lagged.
+            const size_t low = rec_opts.low_mib << 20;
+            uint64_t slot_bytes = 0;
+            for (const auto & role : big_layout.formats.front().role) { slot_bytes += role.bytes; }
+            const size_t block_bytes_11d = 16 * size_t(slot_bytes);
+
+            const size_t free_before_sub = query_heap_free();
+            int slots_before_sub = 0;
+            if (provider->elastic->preload_slots(rtier, &slots_before_sub, err, sizeof(err))) {
+                provider->api->destroy(rtier);
+                fail(err);
+            }
+            if (slots_before_sub > 32 && free_before_sub > (192ull << 20)) {
+                const size_t raw_sub = ((free_before_sub - (64ull << 20)) / (1ull << 20)) * (1ull << 20);
+                const size_t sub_bytes = std::min(buft_max, raw_sub);
+                if (sub_bytes > 0 && sub_bytes < free_before_sub && free_before_sub - sub_bytes < low) {
+                    if (provider->api->begin(rtier, 2, 0, 0, err, sizeof(err))) {
+                        provider->api->destroy(rtier);
+                        fail(err);
+                    }
+                    ggml_backend_buffer_t sub_buf = ggml_backend_buft_alloc_buffer(dev_buft, sub_bytes);
+                    if (!sub_buf) {
+                        provider->api->destroy(rtier);
+                        fail("armed Vulkan sub-free headroom alloc unexpectedly failed");
+                    }
+                    int slots_after_sub = 0;
+                    if (provider->elastic->preload_slots(rtier, &slots_after_sub, err, sizeof(err))) {
+                        ggml_backend_buffer_free(sub_buf);
+                        provider->api->destroy(rtier);
+                        fail(err);
+                    }
+                    const size_t free_after_sub = query_heap_free();
+                    const size_t expected_reclaim = low - (free_before_sub - sub_bytes);
+                    const uint64_t immediate_reclaimed_bytes = slots_after_sub < slots_before_sub
+                        ? uint64_t(slots_before_sub - slots_after_sub) * slot_bytes : 0;
+                    // reclaim_one aligns requested up by 2 MiB and stops at the first block count
+                    // whose cumulative bytes cover shortfall, so total reclaimed bytes must stay
+                    // strictly below (expected_reclaim + 2 MiB + one full block).
+                    const uint64_t max_immediate_bytes = expected_reclaim + (2ull << 20) + block_bytes_11d;
+                    if (!(slots_after_sub < slots_before_sub) ||
+                        immediate_reclaimed_bytes < expected_reclaim) {
+                        ggml_backend_buffer_free(sub_buf);
+                        provider->api->destroy(rtier);
+                        fail("armed Vulkan sub-free alloc did not immediately reclaim needed headroom");
+                    }
+                    if (immediate_reclaimed_bytes >= max_immediate_bytes) {
+                        ggml_backend_buffer_free(sub_buf);
+                        provider->api->destroy(rtier);
+                        std::fprintf(stderr,
+                            "proactive_headroom_reclaim over-reclaimed %d -> %d slots (%.0f MiB for %.0f MiB deficit, max %.0f MiB)\n",
+                            slots_before_sub, slots_after_sub,
+                            immediate_reclaimed_bytes / 1048576.0, expected_reclaim / 1048576.0,
+                            max_immediate_bytes / 1048576.0);
+                        fail("armed Vulkan sub-free alloc over-reclaimed beyond needed blocks");
+                    }
+                    if (provider->elastic->phase_complete(rtier, 0, err, sizeof(err))) {
+                        ggml_backend_buffer_free(sub_buf);
+                        provider->api->destroy(rtier);
+                        fail(err);
+                    }
+                    int slots_after_disarm = 0;
+                    if (provider->elastic->preload_slots(rtier, &slots_after_disarm, err, sizeof(err))) {
+                        ggml_backend_buffer_free(sub_buf);
+                        provider->api->destroy(rtier);
+                        fail(err);
+                    }
+                    const size_t free_after_disarm = query_heap_free();
+                    if (slots_after_disarm != slots_after_sub) {
+                        ggml_backend_buffer_free(sub_buf);
+                        provider->api->destroy(rtier);
+                        std::fprintf(stderr,
+                            "phase_complete(false) drained extra slots without new pressure (%d -> %d)\n",
+                            slots_after_sub, slots_after_disarm);
+                        fail("Vulkan phase_complete(false) drained extra blocks after headroom was already reclaimed");
+                    }
+                    if (provider->elastic->phase_complete(rtier, 0, err, sizeof(err))) {
+                        ggml_backend_buffer_free(sub_buf);
+                        provider->api->destroy(rtier);
+                        fail(err);
+                    }
+                    int slots_after_repeat = 0;
+                    if (provider->elastic->preload_slots(rtier, &slots_after_repeat, err, sizeof(err))) {
+                        ggml_backend_buffer_free(sub_buf);
+                        provider->api->destroy(rtier);
+                        fail(err);
+                    }
+                    if (slots_after_repeat != slots_after_disarm) {
+                        ggml_backend_buffer_free(sub_buf);
+                        provider->api->destroy(rtier);
+                        std::fprintf(stderr,
+                            "repeated phase_complete(false) drained slots on stale report (%d -> %d)\n",
+                            slots_after_disarm, slots_after_repeat);
+                        fail("repeated Vulkan phase_complete(false) drained blocks without new pressure");
+                    }
+                    std::printf("  PASS proactive_headroom_reclaim (sub=%.0f MiB, free %.0f -> %.0f -> %.0f MiB, slots %d -> %d -> %d)\n",
+                        sub_bytes / 1048576.0, free_before_sub / 1048576.0,
+                        free_after_sub / 1048576.0, free_after_disarm / 1048576.0,
+                        slots_before_sub, slots_after_sub, slots_after_disarm);
+
+                    // 11e: Simulate genuine new lazy scratch growth between layers while disarmed.
+                    // Runs in the same disarmed prefill phase right after 11d so it verifies BOTH:
+                    //   - immediate-telemetry drivers (Windows WDDM), where free_after_disarm >= low;
+                    //   - lagged/budget-coupled drivers (Linux RADV), where free_after_disarm < low
+                    //     while uncredited reclaimed bytes hold effective free space >= low.
+                    const size_t baseline_after_sub = free_before_sub - sub_bytes;
+                    const size_t observed_credit = free_after_disarm > baseline_after_sub
+                        ? free_after_disarm - baseline_after_sub : 0;
+                    const size_t est_uncredited = (free_after_disarm < low && immediate_reclaimed_bytes > observed_credit)
+                        ? size_t(immediate_reclaimed_bytes - observed_credit) : 0;
+                    const size_t eff_before_scratch = free_after_disarm + est_uncredited;
+                    const size_t target_after_scratch = low * 3 / 4;
+                    if (slots_after_disarm > 32 && eff_before_scratch > target_after_scratch) {
+                        const size_t scratch_bytes =
+                            ((eff_before_scratch - target_after_scratch) / (1ull << 20)) * (1ull << 20);
+                        if (scratch_bytes >= (16ull << 20) && scratch_bytes <= buft_max) {
+                            ggml_backend_buffer_t scratch = ggml_backend_buft_alloc_buffer(dev_buft, scratch_bytes);
+                            if (!scratch) {
+                                ggml_backend_buffer_free(sub_buf);
+                                provider->api->destroy(rtier);
+                                fail("Vulkan inter-layer scratch allocation failed");
+                            }
+                            int slots_after_scratch = 0;
+                            if (provider->elastic->preload_slots(rtier, &slots_after_scratch, err, sizeof(err))) {
+                                ggml_backend_buffer_free(scratch);
+                                ggml_backend_buffer_free(sub_buf);
+                                provider->api->destroy(rtier);
+                                fail(err);
+                            }
+                            const size_t pressured = query_heap_free();
+                            if (slots_after_scratch != slots_after_disarm) {
+                                ggml_backend_buffer_free(scratch);
+                                ggml_backend_buffer_free(sub_buf);
+                                provider->api->destroy(rtier);
+                                fail("disarmed inter-layer scratch allocation unexpectedly reclaimed elastic slots");
+                            }
+                            if (provider->elastic->phase_complete(rtier, 0, err, sizeof(err))) {
+                                ggml_backend_buffer_free(scratch);
+                                ggml_backend_buffer_free(sub_buf);
+                                provider->api->destroy(rtier);
+                                fail(err);
+                            }
+                            int slots_after_layer = 0;
+                            if (provider->elastic->preload_slots(rtier, &slots_after_layer, err, sizeof(err))) {
+                                ggml_backend_buffer_free(scratch);
+                                ggml_backend_buffer_free(sub_buf);
+                                provider->api->destroy(rtier);
+                                fail(err);
+                            }
+                            const size_t restored = query_heap_free();
+                            const size_t expected_layer_shortfall =
+                                low > (eff_before_scratch - scratch_bytes) ? low - (eff_before_scratch - scratch_bytes) : 0;
+                            const uint64_t layer_reclaimed_bytes = slots_after_layer < slots_after_disarm
+                                ? uint64_t(slots_after_disarm - slots_after_layer) * slot_bytes : 0;
+                            if (slots_after_layer >= slots_after_disarm ||
+                                layer_reclaimed_bytes < expected_layer_shortfall ||
+                                layer_reclaimed_bytes >= expected_layer_shortfall + block_bytes_11d) {
+                                ggml_backend_buffer_free(scratch);
+                                ggml_backend_buffer_free(sub_buf);
+                                provider->api->destroy(rtier);
+                                std::fprintf(stderr,
+                                    "inter_layer_headroom reclaimed %d -> %d slots (%.0f MiB for %.0f MiB shortfall)\n",
+                                    slots_after_disarm, slots_after_layer,
+                                    layer_reclaimed_bytes / 1048576.0, expected_layer_shortfall / 1048576.0);
+                                fail("Vulkan layer boundary did not restore bounded prefill headroom");
+                            }
+                            // Follow-up layer boundary with no further allocation must not drain more slots.
+                            if (provider->elastic->phase_complete(rtier, 0, err, sizeof(err))) {
+                                ggml_backend_buffer_free(scratch);
+                                ggml_backend_buffer_free(sub_buf);
+                                provider->api->destroy(rtier);
+                                fail(err);
+                            }
+                            int slots_after_layer_repeat = 0;
+                            if (provider->elastic->preload_slots(rtier, &slots_after_layer_repeat, err, sizeof(err))) {
+                                ggml_backend_buffer_free(scratch);
+                                ggml_backend_buffer_free(sub_buf);
+                                provider->api->destroy(rtier);
+                                fail(err);
+                            }
+                            ggml_backend_buffer_free(scratch);
+                            if (slots_after_layer_repeat != slots_after_layer) {
+                                ggml_backend_buffer_free(sub_buf);
+                                provider->api->destroy(rtier);
+                                fail("follow-up Vulkan layer boundary drained extra blocks without new pressure");
+                            }
+                            std::printf("  PASS inter_layer_headroom (scratch=%.0f MiB, free %.0f -> %.0f MiB, slots %d -> %d -> %d)\n",
+                                scratch_bytes / 1048576.0, pressured / 1048576.0, restored / 1048576.0,
+                                slots_after_disarm, slots_after_layer, slots_after_layer_repeat);
+                        }
+                    }
+
+                    ggml_backend_buffer_free(sub_buf);
+                    if (provider->elastic->phase_complete(rtier, 1, err, sizeof(err))) {
+                        provider->api->destroy(rtier);
+                        fail(err);
+                    }
+                }
+            }
             provider->api->destroy(rtier);
+
+            // 11f: Two-block reclamation invariant (F3):
+            //   - Soft headroom deficit > 1 block with zero raw deficit must stop at 1 remaining block
+            //     (refreshing armed headroom after block 1 is freed, preserving the final block).
+            //   - Hard raw shortfall > 1 block must reclaim both blocks so the allocation succeeds.
+            {
+                std::vector<ggml_backend_buffer_t> fillers;
+                const size_t max_chunk = std::min(buft_max, size_t(1024ull << 20));
+                while (true) {
+                    const size_t cur_free = query_heap_free();
+                    if (cur_free <= (1368ull << 20)) { break; }
+                    size_t chunk = cur_free - (1352ull << 20);
+                    chunk = std::min(chunk, max_chunk);
+                    chunk = (chunk / (1ull << 20)) * (1ull << 20);
+                    if (chunk < (16ull << 20)) { break; }
+                    ggml_backend_buffer_t fbuf = ggml_backend_buft_alloc_buffer(dev_buft, chunk);
+                    if (!fbuf) { break; }
+                    fillers.push_back(fbuf);
+                }
+
+                ssd::gpu::testing::tier_options two_opts = rec_opts;
+                two_opts.low_mib = 512;
+                two_opts.safety_mib = 512;
+                two_opts.margin_mib = 512;
+                two_opts.high_mib = 640;
+                two_opts.max_slots = 32; // exactly 2 blocks of 16 slots (~408 MiB each on big_layout)
+                const size_t two_headroom = two_opts.low_mib << 20;
+                void * tier2 = provider->testing->create(UINT64_MAX, &two_opts, err, sizeof(err));
+                if (!tier2) {
+                    for (auto * b : fillers) { ggml_backend_buffer_free(b); }
+                    fail(err);
+                }
+                if (provider->api->declare(tier2, &big_layout.c, err, sizeof(err)) ||
+                    provider->elastic->reserve(tier2, err, sizeof(err)) ||
+                    provider->elastic->phase_complete(tier2, 1, err, sizeof(err))) {
+                    provider->api->destroy(tier2);
+                    for (auto * b : fillers) { ggml_backend_buffer_free(b); }
+                    fail(err);
+                }
+                int slots_two = 0;
+                if (provider->elastic->preload_slots(tier2, &slots_two, err, sizeof(err))) {
+                    provider->api->destroy(tier2);
+                    for (auto * b : fillers) { ggml_backend_buffer_free(b); }
+                    fail(err);
+                }
+                const size_t free_two = query_heap_free();
+                const size_t block_bytes = 16 * size_t(slot_bytes);
+                if (slots_two == 32 && free_two > (256ull << 20) && free_two < (1100ull << 20) &&
+                        block_bytes > (256ull << 20)) {
+                    // 11f-1: Soft headroom deficit (512 - 64 = 448 MiB > 1 block ~408 MiB) with zero raw deficit.
+                    const size_t soft_need = ((free_two - (64ull << 20)) / (1ull << 20)) * (1ull << 20);
+                    if (soft_need > 0 && soft_need < free_two && soft_need <= buft_max &&
+                            (two_headroom - (free_two - soft_need)) > block_bytes) {
+                        if (provider->api->begin(tier2, 1, 0, 0, err, sizeof(err))) {
+                            provider->api->destroy(tier2);
+                            for (auto * b : fillers) { ggml_backend_buffer_free(b); }
+                            fail(err);
+                        }
+                        ggml_backend_buffer_t soft_buf = ggml_backend_buft_alloc_buffer(dev_buft, soft_need);
+                        int slots_after_soft = -1;
+                        if (!soft_buf || provider->elastic->preload_slots(tier2, &slots_after_soft, err, sizeof(err))) {
+                            if (soft_buf) { ggml_backend_buffer_free(soft_buf); }
+                            provider->api->destroy(tier2);
+                            for (auto * b : fillers) { ggml_backend_buffer_free(b); }
+                            fail("two-block soft headroom allocation failed");
+                        }
+                        ggml_backend_buffer_free(soft_buf);
+                        if (slots_after_soft != 16) {
+                            provider->api->destroy(tier2);
+                            for (auto * b : fillers) { ggml_backend_buffer_free(b); }
+                            std::fprintf(stderr, "two-block soft headroom left %d slots (expected 16)\n", slots_after_soft);
+                            fail("headroom-only reclamation consumed the final elastic block");
+                        }
+                        if (provider->elastic->phase_complete(tier2, 1, err, sizeof(err))) {
+                            provider->api->destroy(tier2);
+                            for (auto * b : fillers) { ggml_backend_buffer_free(b); }
+                            fail(err);
+                        }
+
+                        // 11f-2: Hard raw shortfall exceeding 1 block (> 408 MiB) must consume both blocks.
+                        int slots_before_hard = 0;
+                        if (provider->elastic->preload_slots(tier2, &slots_before_hard, err, sizeof(err))) {
+                            provider->api->destroy(tier2);
+                            for (auto * b : fillers) { ggml_backend_buffer_free(b); }
+                            fail(err);
+                        }
+                        const size_t free_hard = query_heap_free();
+                        const size_t hard_need = ((free_hard + block_bytes + (32ull << 20)) / (1ull << 20)) * (1ull << 20);
+                        if (slots_before_hard == 32 && hard_need <= buft_max) {
+                            if (provider->api->begin(tier2, 2, 0, 0, err, sizeof(err))) {
+                                provider->api->destroy(tier2);
+                                for (auto * b : fillers) { ggml_backend_buffer_free(b); }
+                                fail(err);
+                            }
+                            ggml_backend_buffer_t hard_buf = ggml_backend_buft_alloc_buffer(dev_buft, hard_need);
+                            int slots_after_hard = -1;
+                            if (!hard_buf || provider->elastic->preload_slots(tier2, &slots_after_hard, err, sizeof(err))) {
+                                if (hard_buf) { ggml_backend_buffer_free(hard_buf); }
+                                provider->api->destroy(tier2);
+                                for (auto * b : fillers) { ggml_backend_buffer_free(b); }
+                                fail("two-block hard raw shortfall allocation failed to reclaim both blocks");
+                            }
+                            ggml_backend_buffer_free(hard_buf);
+                            if (slots_after_hard != 0) {
+                                provider->api->destroy(tier2);
+                                for (auto * b : fillers) { ggml_backend_buffer_free(b); }
+                                std::fprintf(stderr, "two-block hard shortfall left %d slots (expected 0)\n", slots_after_hard);
+                                fail("hard raw shortfall did not reclaim final elastic block");
+                            }
+                            std::printf("  PASS two_block_reclaim_boundary (soft: 32 -> %d slots, hard: 32 -> %d slots)\n",
+                                slots_after_soft, slots_after_hard);
+                        } else {
+                            std::printf("  SKIP two_block_reclaim_boundary (slots_before_hard=%d, hard_need=%.0f MiB, buft_max=%.0f MiB)\n",
+                                slots_before_hard, hard_need / 1048576.0, buft_max / 1048576.0);
+                        }
+                    } else {
+                        std::printf("  SKIP two_block_reclaim_boundary (soft_need=%.0f MiB, free_two=%.0f MiB)\n",
+                            soft_need / 1048576.0, free_two / 1048576.0);
+                    }
+                } else {
+                    std::printf("  SKIP two_block_reclaim_boundary (slots_two=%d, free_two=%.0f MiB)\n",
+                        slots_two, free_two / 1048576.0);
+                }
+                provider->api->destroy(tier2);
+
+                // 11g: Multi-chunk prompt re-arm preserves displaced capacity for regrown reuse gating (F7):
+                // Chunk 1 shrinks 32 -> 16 slots, disarms via phase_complete(false), then Chunk 2 re-arms
+                // with zero further shrinkage; decode regrowth 16 -> 32 must mark all 16 restored slots so
+                // a cold 1-hit miss is rejected under priced admission while a 2nd hit is admitted.
+                {
+                    ssd::gpu::testing::tier_options mc_opts = two_opts;
+                    mc_opts.adaptive_admission = true;
+                    mc_opts.count_policy = true;
+                    mc_opts.min_count = 2.5;
+                    mc_opts.half_life = 64.0;
+                    mc_opts.async_upload = false;
+                    mc_opts.deferred_upload = false;
+                    void * tier3 = provider->testing->create(UINT64_MAX, &mc_opts, err, sizeof(err));
+                    if (!tier3) {
+                        for (auto * b : fillers) { ggml_backend_buffer_free(b); }
+                        fail(err);
+                    }
+                    auto cleanup_t3 = [&]() {
+                        provider->api->destroy(tier3);
+                        for (auto * b : fillers) { ggml_backend_buffer_free(b); }
+                    };
+                    if (provider->api->declare(tier3, &big_layout.c, err, sizeof(err)) ||
+                        provider->elastic->reserve(tier3, err, sizeof(err)) ||
+                        provider->elastic->phase_complete(tier3, 1, err, sizeof(err))) {
+                        cleanup_t3();
+                        fail(err);
+                    }
+                    int slots_mc = 0;
+                    if (provider->elastic->preload_slots(tier3, &slots_mc, err, sizeof(err))) {
+                        cleanup_t3();
+                        fail(err);
+                    }
+                    const uint64_t cap_init = provider->policy->device_bytes(tier3);
+                    const size_t free_mc = query_heap_free();
+                    if (slots_mc == 32 && cap_init > 0 && free_mc > (256ull << 20)) {
+                        const size_t r0 = size_t(big_layout.formats.front().role[0].bytes);
+                        const size_t r1 = size_t(big_layout.formats.front().role[1].bytes);
+                        const size_t r2 = size_t(big_layout.formats.front().role[2].bytes);
+                        std::vector<uint8_t> z0(r0, 0), z1(r1, 0), z2(r2, 0);
+                        std::vector<ssd_vram_request> init_reqs(32);
+                        for (int e = 0; e < 32; ++e) {
+                            init_reqs[size_t(e)] = make_request(0, e, 1.0f, r0, r1, r2);
+                            int copied = 0;
+                            if (provider->elastic->preload(tier3, &init_reqs[size_t(e)],
+                                    z0.data(), z1.data(), z2.data(), &copied, err, sizeof(err)) || !copied) {
+                                cleanup_t3();
+                                fail("multi-chunk regrown fixture failed to preload initial slots");
+                            }
+                        }
+                        // Execute four decode tokens so all 32 slots become valid non-preloaded decode entries
+                        // and adaptive admission becomes priced (resident_us_per_expert > 0, ram_us > 0).
+                        std::vector<float> big_x(4096, 0.25f), big_out(8 * 4096, 0.0f);
+                        int hit_slots[8] = {};
+                        for (int tok = 0; tok < 4; ++tok) {
+                            if (tok == 1) {
+                                provider->policy->set_miss_cost(tier3, 50000.0, 100000.0);
+                            }
+                            if (provider->api->begin(tier3, 1, uint64_t(tok + 1), 1, err, sizeof(err)) ||
+                                provider->format->prepare(tier3, init_reqs.data() + size_t(tok) * 8, 8, hit_slots, err, sizeof(err)) ||
+                                provider->format->launch(tier3, big_x.data(), big_x.size() * sizeof(float), &act_swiglu, err, sizeof(err)) ||
+                                provider->api->finish(tier3, big_out.data(), 4096, err, sizeof(err))) {
+                                cleanup_t3();
+                                fail(err);
+                            }
+                        }
+
+                        // Chunk 1: reclaim 1 block (32 -> 16 slots), then disarm prefill.
+                        const size_t free_c1 = query_heap_free();
+                        const size_t c1_need = std::min<size_t>(buft_max,
+                            size_t(((free_c1 > (64ull << 20) ? free_c1 - (64ull << 20) : 0) / (1ull << 20)) * (1ull << 20)));
+                        if (c1_need > 0 && c1_need < free_c1 && (two_headroom - (free_c1 - c1_need)) > block_bytes) {
+                            if (provider->api->begin(tier3, 1, 0, 0, err, sizeof(err))) {
+                                cleanup_t3();
+                                fail(err);
+                            }
+                            ggml_backend_buffer_t c1_buf = ggml_backend_buft_alloc_buffer(dev_buft, c1_need);
+                            if (!c1_buf) {
+                                cleanup_t3();
+                                fail("multi-chunk chunk-1 headroom allocation failed");
+                            }
+                            if (provider->elastic->phase_complete(tier3, 0, err, sizeof(err))) {
+                                ggml_backend_buffer_free(c1_buf);
+                                cleanup_t3();
+                                fail(err);
+                            }
+                            const uint64_t cap_c1 = provider->policy->device_bytes(tier3);
+                            if (cap_c1 != cap_init / 2) {
+                                ggml_backend_buffer_free(c1_buf);
+                                cleanup_t3();
+                                fail("multi-chunk chunk-1 did not shrink from 32 to 16 slots");
+                            }
+
+                            // Chunk 2: re-arm prefill on the same prompt without any further shrinkage.
+                            if (provider->api->begin(tier3, 1, 0, 0, err, sizeof(err)) ||
+                                provider->elastic->phase_complete(tier3, 0, err, sizeof(err))) {
+                                ggml_backend_buffer_free(c1_buf);
+                                cleanup_t3();
+                                fail(err);
+                            }
+                            const uint64_t cap_c2 = provider->policy->device_bytes(tier3);
+                            if (cap_c2 != cap_c1) {
+                                ggml_backend_buffer_free(c1_buf);
+                                cleanup_t3();
+                                fail("multi-chunk chunk-2 unexpectedly changed slot capacity");
+                            }
+
+                            // Release chunk-1 pressure and regrow 16 -> 32 slots at decode transition.
+                            ggml_backend_buffer_free(c1_buf);
+                            if (provider->elastic->phase_complete(tier3, 1, err, sizeof(err))) {
+                                cleanup_t3();
+                                fail(err);
+                            }
+                            const uint64_t cap_regrown = provider->policy->device_bytes(tier3);
+                            int empty_after_grow = 0;
+                            if (provider->elastic->preload_slots(tier3, &empty_after_grow, err, sizeof(err))) {
+                                cleanup_t3();
+                                fail(err);
+                            }
+                            if (cap_regrown != cap_init || empty_after_grow != 16) {
+                                cleanup_t3();
+                                fail("multi-chunk decode regrowth did not restore 16 empty slots");
+                            }
+
+                            // Token 5: cold 1-hit miss must be rejected on regrown empty slots.
+                            const int32_t cold_id = 40;
+                            const ssd_vram_request cold_req = make_request(0, cold_id, 1.0f, r0, r1, r2);
+                            int cold_slot = -1;
+                            if (provider->api->begin(tier3, 1, 5, 1, err, sizeof(err)) ||
+                                provider->format->prepare(tier3, &cold_req, 1, &cold_slot, err, sizeof(err)) ||
+                                provider->format->launch(tier3, big_x.data(), big_x.size() * sizeof(float), &act_swiglu, err, sizeof(err)) ||
+                                provider->api->admit(tier3, &cold_req, z0.data(), z1.data(), z2.data(), 0, err, sizeof(err)) ||
+                                provider->api->finish(tier3, big_out.data(), 4096, err, sizeof(err))) {
+                                cleanup_t3();
+                                fail(err);
+                            }
+                            uint8_t cold_held = 0;
+                            provider->residency->held(tier3, 0, &cold_id, 1, &cold_held);
+                            int32_t init_ids[32];
+                            uint8_t init_held[32] = {};
+                            for (int e = 0; e < 32; ++e) { init_ids[e] = e; }
+                            provider->residency->held(tier3, 0, init_ids, 32, init_held);
+                            int surviving_after_cold = 0;
+                            for (int e = 0; e < 32; ++e) { surviving_after_cold += init_held[e] != 0; }
+                            if (cold_held != 0 || surviving_after_cold != 16) {
+                                cleanup_t3();
+                                fail("multi-chunk regrown slot admitted a cold 1-hit miss after prefill re-arm");
+                            }
+
+                            // Token 6: 2nd hit (reuse) must be admitted into a regrown empty slot without eviction.
+                            if (provider->api->begin(tier3, 1, 6, 1, err, sizeof(err)) ||
+                                provider->format->prepare(tier3, &cold_req, 1, &cold_slot, err, sizeof(err)) ||
+                                provider->format->launch(tier3, big_x.data(), big_x.size() * sizeof(float), &act_swiglu, err, sizeof(err)) ||
+                                provider->api->admit(tier3, &cold_req, z0.data(), z1.data(), z2.data(), 0, err, sizeof(err)) ||
+                                provider->api->finish(tier3, big_out.data(), 4096, err, sizeof(err))) {
+                                cleanup_t3();
+                                fail(err);
+                            }
+                            uint8_t reuse_held = 0;
+                            provider->residency->held(tier3, 0, &cold_id, 1, &reuse_held);
+                            provider->residency->held(tier3, 0, init_ids, 32, init_held);
+                            int surviving_after_reuse = 0;
+                            for (int e = 0; e < 32; ++e) { surviving_after_reuse += init_held[e] != 0; }
+                            if (reuse_held != 1 || surviving_after_reuse != 16) {
+                                cleanup_t3();
+                                fail("multi-chunk regrown slot did not admit reused miss into a regrown empty slot");
+                            }
+                            std::printf("  PASS multi_chunk_regrown_reuse_gate (slots 32 -> 16 -> 16 -> 32, cold_held=%d, reuse_held=%d, kept=%d)\n",
+                                int(cold_held), int(reuse_held), surviving_after_reuse);
+                        } else {
+                            std::printf("  SKIP multi_chunk_regrown_reuse_gate (free_c1=%.0f MiB)\n", free_c1 / 1048576.0);
+                        }
+                    } else {
+                        std::printf("  SKIP multi_chunk_regrown_reuse_gate (slots_mc=%d, free_mc=%.0f MiB)\n",
+                            slots_mc, free_mc / 1048576.0);
+                    }
+                    provider->api->destroy(tier3);
+                }
+                for (auto * b : fillers) { ggml_backend_buffer_free(b); }
+            }
         }
     }
 

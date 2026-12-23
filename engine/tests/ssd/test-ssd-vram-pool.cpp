@@ -259,6 +259,40 @@ int main() { try {
         }
         vram_slot_table none(1,{1},true,0,true,16);price(none,0,0,1000);
         none.next_token();none.prepare(&a,1);require(none.admissions[0]<0,"a tier that saves nothing on a candidate admitted");publish(none);
+        // Synchronous decode-path demotion cost (e.g. Vulkan D2H readback when drive_us == 0 so drive_saving == ram_saving):
+        // prefers evicting a redundant RAM-backed entry over a unique VRAM-only entry, rejects moderate candidates whose
+        // savings do not cover the demotion penalty, and still admits sufficiently hot candidates.
+        {
+            const auto c=request(1,3);
+            vram_slot_table d(2,{1},true,2.5,true,16);
+            price(d,100,100,100);
+            d.demote_cost=1500;
+            d.ram_holds=[](void *,int32_t layer,int32_t expert){return int(layer==1 && expert==2);};
+            d.next_token();
+            const ssd_vram_request init[]={a,b}; // a: unique VRAM-only, b: redundant RAM-backed
+            d.prepare(init,2);publish(d);
+            d.layers[1].counts[1]=0.6; // unique VRAM-only, colder raw score
+            d.layers[1].counts[2]=1.5; // RAM-backed, warmer raw score
+            d.layers[1].counts[3]=2.5; // candidate: 2.5*100=250 > 1.5*100*1.1=165, but < (0.6*100+1500)*1.1=1716
+            d.next_token();d.prepare(&c,1);
+            require(d.admissions[0]>=0 && d.has_evicted[0] && d.evicted[0].expert==2,
+                    "demote_cost did not prefer evicting a redundant RAM-backed victim over a unique VRAM-only entry");
+            publish(d);
+            // Single unique VRAM-only slot: moderate candidate must be rejected, very hot candidate must be admitted.
+            vram_slot_table u(1,{1},true,2.5,true,16);
+            price(u,100,100,100);
+            u.demote_cost=1500;
+            u.next_token();u.prepare(&a,1);publish(u);
+            u.layers[1].counts[1]=0.6;
+            u.layers[1].counts[2]=2.5;
+            u.next_token();u.prepare(&b,1);
+            require(u.admissions[0]<0,"demote_cost failed to reject an unprofitable eviction of a unique VRAM-only entry");
+            publish(u);
+            u.layers[1].counts[2]=20.0; // 20*100=2000 > (0.6*100+1500)*1.1=1716
+            u.next_token();u.prepare(&b,1);
+            require(u.admissions[0]>=0 && u.evictions==1,"demote_cost blocked a sufficiently hot candidate");
+            publish(u);
+        }
     }
     // A shrink gives up the least valuable entries (compaction): the most valuable of the leaving slots' entries move
     // into empty slots below the boundary first, then onto entries worth less; live slots neither move nor take a move.
@@ -566,6 +600,31 @@ int main() { try {
                 "warm topic-shift swap violated unique VRAM-only, hysteresis, or same-prompt seed protection");
         require(!w.holds(0, 1) && w.holds(0, 2) && w.holds(0, 3) && w.holds(1, 10),
                 "warm topic-shift swap touched unique VRAM-only, hot backup, or active seed");
+    }
+    // Regrown post-prefill empty slots require proven reuse under priced admission, while
+    // non-regrown empty slots still accept 1-hit misses immediately and invalidate() clears regrown.
+    {
+        vram_slot_table g(2, {1}, true, 2.5, true, 64, 0, 92, 32);
+        g.candidate_saving = 200.0; g.ram_saving = 200.0; g.drive_saving = 1000.0;
+        g.mark_regrown(0, 1); // slot 0 regrown, slot 1 ordinary empty
+        const auto r1 = request(1, 1), r2 = request(1, 2);
+        g.next_token(); g.prepare(&r1, 1);
+        require(g.admissions[0] == 1, "1-hit miss did not take ordinary empty slot ahead of regrown slot");
+        publish(g);
+        g.next_token(); g.prepare(&r2, 1); // only regrown slot 0 remains empty; count == 1.0 < 1.5
+        require(g.admissions[0] < 0 && g.slots[0].regrown, "1-hit miss consumed regrown empty slot under priced admission");
+        publish(g);
+        g.next_token(); g.prepare(&r2, 1); // 2nd hit: count ~= 1.99 >= 1.5
+        require(g.admissions[0] == 0 && !g.slots[0].regrown && !g.has_evicted[0],
+                "reused miss did not claim regrown empty slot without eviction");
+        publish(g);
+        g.mark_regrown(0, 2); // occupied valid slots stay unaffected
+        require(!g.slots[0].regrown && !g.slots[1].regrown, "mark_regrown flagged valid occupied slots");
+        g.resize_global(3);
+        g.mark_regrown(2, 1);
+        require(g.slots[2].regrown, "mark_regrown did not flag resized empty slot");
+        g.invalidate();
+        require(!g.slots[2].regrown, "invalidate() did not clear regrown flag");
     }
     std::printf("VRAM_GLOBAL_POOL_PASS assertions=%d\n",checks);return 0;
 } catch(const std::exception & e) { std::fprintf(stderr,"VRAM_GLOBAL_POOL_FAIL: %s\n",e.what());return 1; } }

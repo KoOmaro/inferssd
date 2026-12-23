@@ -27,6 +27,10 @@ public:
         // prefill's for a layer its pass has not reached. Its first use makes it what that use makes of an empty
         // slot: a prefill's, a seed of its prompt (adopt_preloaded); decode's, an entry admitted at that request.
         bool preloaded = false;
+        // regrown: empty slot returned after a prefill shrink (mark_regrown). Under priced decode admission it
+        // requires proven reuse (min_occupied_count(true)) so cold 1-hit misses in early layers do not consume
+        // regrown headroom slots with speculative single-use uploads.
+        bool regrown = false;
     };
     struct layer {
         size_t begin = 0, count = 0;
@@ -64,6 +68,9 @@ public:
     // exceeds the victim's count x that saving. Both counts cover the same memory, so the rule needs no horizon. A
     // free slot takes any expert the tier saves time on: a deferred upload is off the decode's critical path.
     double candidate_saving = -1, ram_saving = -1, drive_saving = -1;
+    // Measured synchronous D2H demotion penalty in microseconds paid on the decode critical path when evicting a
+    // unique VRAM-only entry (!ram_copy). Defaults to 0 for async-demote or non-demoting tiers.
+    double demote_cost = 0.0;
     static constexpr double admission_margin = 1.10;
     static constexpr double warm_seed_hysteresis = 1.5;
     static constexpr double warm_seed_min_rel = 1.25;
@@ -74,7 +81,14 @@ public:
     bool priced() const { return count_decay && candidate_saving >= 0; }
     double ram_saving_clamped() const { return ram_saving > 0.0 ? ram_saving : 0.0; }
     double drive_saving_clamped() const { return drive_saving > 0.0 ? drive_saving : 0.0; }
-    bool prefer_evict_ram_on_tie() const { return !priced() || ram_saving_clamped() <= drive_saving_clamped(); }
+    double demote_cost_clamped() const { return demote_cost > 0.0 ? demote_cost : 0.0; }
+    bool prefer_evict_ram_on_tie() const {
+        return !priced() || ram_saving_clamped() <= drive_saving_clamped() || demote_cost > 0.0;
+    }
+    static double eviction_cost(double s, bool has_ram, double ram_s, double drv_s, double demote_c) {
+        if (has_ram) { return s * ram_s; }
+        return std::max(s * drv_s, s * ram_s + demote_c);
+    }
     double effective_value(const entry & e, bool has_ram) const {
         const double s = score(e);
         return priced() ? s * (has_ram ? ram_saving_clamped() : drive_saving_clamped()) : s;
@@ -197,6 +211,16 @@ public:
         for (int id : pool_layers) {
             layers[id].begin = 0;
             layers[id].count = capacity;
+        }
+    }
+    // Marks empty slots in [first, first + count) as post-prefill regrown headroom slots so priced decode
+    // admission requires proven reuse (min_occupied_count(true)) before consuming them.
+    void mark_regrown(size_t first, size_t count) {
+        if (in_flight || lease_generation) { throw std::runtime_error("invalid VRAM mark_regrown phase"); }
+        const size_t end = std::min(slots.size(), first + count);
+        for (size_t i = first; i < end; ++i) {
+            auto & e = slots[i];
+            if (!e.valid && !e.locked && !e.uploading && !e.native_refs) { e.regrown = true; }
         }
     }
     // A shrink to `keep` slots gives up the least valuable entries, not whatever the slots past `keep` hold: the moves
@@ -330,7 +354,7 @@ public:
     }
     // The native consumer cancelled: no payload is valid any more; heat stays.
     void invalidate() {
-        for(auto & e:slots)change(e,[](entry & x){x.valid=false;x.locked=false;});
+        for(auto & e:slots)change(e,[](entry & x){x.valid=false;x.locked=false;x.regrown=false;});
     }
     void clear() {
         if(in_flight || lease_generation || native_pinned()) { throw std::runtime_error("clear with live VRAM slots"); }
@@ -397,6 +421,7 @@ public:
         const bool is_priced=priced();
         const double ram_s=is_priced?ram_saving_clamped():1.0;
         const double drv_s=is_priced?drive_saving_clamped():1.0;
+        const double demote_c=is_priced?demote_cost_clamped():0.0;
         const double min_s=std::min(ram_s,drv_s);
         const bool evict_ram_tie=prefer_evict_ram_on_tie();
         std::vector<int8_t> ram_cache;
@@ -411,13 +436,18 @@ public:
             const double count=l.counts[requests[j].expert];
             if(count_decay && (is_priced?!(candidate_saving>0):count<minimum_count))continue;
             if(find(requests[j],[](const entry & e){return e.locked || e.native_refs || e.uploading;})>=0)continue;
-            int empty_victim=-1,preloaded_victim=-1,occupied_victim=-1;
+            int empty_victim=-1,regrown_victim=-1,preloaded_victim=-1,occupied_victim=-1;
             double best_val=0.0,best_raw=0.0;
             bool best_ram=false;
             uint64_t best_touched=0;
             for(size_t i=l.begin;i<l.begin+l.count;++i) {
                 const auto & e=slots[i];if(e.locked || e.native_refs || e.uploading || !fits(i,id))continue;
-                if(!e.valid){empty_victim=int(i);break;}
+                if(!e.valid){
+                    if(!e.regrown){empty_victim=int(i);break;}
+                    if(regrown_victim<0)regrown_victim=int(i);
+                    continue;
+                }
+                if(regrown_victim>=0)continue;
                 if(e.preloaded){
                     if(preloaded_victim<0)preloaded_victim=int(i);
                     continue;
@@ -431,7 +461,7 @@ public:
                             s==0.0 && e.touched>=best_touched)continue;
                 }
                 const bool has_ram=is_priced?query_ram(i,e.key):false;
-                const double val=is_priced?s*(has_ram?ram_s:drv_s):s;
+                const double val=is_priced?eviction_cost(s,has_ram,ram_s,drv_s,demote_c):s;
                 bool better=occupied_victim<0;
                 if(!better){
                     if(val!=best_val)better=val<best_val;
@@ -443,9 +473,11 @@ public:
                     occupied_victim=int(i);best_val=val;best_ram=has_ram;best_raw=s;best_touched=e.touched;
                 }
             }
-            const int victim=empty_victim>=0?empty_victim:(preloaded_victim>=0?preloaded_victim:occupied_victim);
+            const int victim=empty_victim>=0?empty_victim:(regrown_victim>=0?regrown_victim:(preloaded_victim>=0?preloaded_victim:occupied_victim));
             if(victim<0)continue;
             auto & e=slots[size_t(victim)];
+            const bool is_regrown=!e.valid && e.regrown;
+            if(is_regrown && count_decay && is_priced && count<min_occupied_count(true))continue;
             const bool occupied=e.valid && !e.preloaded;
             if(occupied && count_decay){
                 if(is_priced){
@@ -456,7 +488,7 @@ public:
                 }
             }
             if(e.valid){evicted[j]=e.key;has_evicted[j]=1;}
-            change(e,[&](entry & x){evictions+=x.valid;x.valid=false;x.seed=x.preloaded=false;x.locked=true;x.key=requests[j];x.keyed=true;x.touched=++clock;});
+            change(e,[&](entry & x){evictions+=x.valid;x.valid=false;x.seed=x.preloaded=x.regrown=false;x.locked=true;x.key=requests[j];x.keyed=true;x.touched=++clock;});
             admissions[j]=victim;
         }
         in_flight=true;

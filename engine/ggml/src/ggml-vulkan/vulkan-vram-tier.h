@@ -13,8 +13,15 @@ namespace ssd { namespace gpu {
 //     0: nothing could be freed
 //   < 0: reclaimer error / poisoned
 using vk_oom_reclaimer_fn = int (*)(void * userdata, size_t requested_bytes, size_t * freed_bytes);
+// Optional headroom query (bytes of DEVICE_LOCAL budget an armed elastic tier wants kept free
+// after non-tier allocations, e.g. watermark_low_mib = vram.reserve_mib + 256 MiB). Returns 0
+// when disarmed or at its final block. When non-null, `*out_uncredited_bytes` reports bytes
+// already released during the current prefill phase that lagged driver budget telemetry has not
+// yet credited back to `(heapBudget - heapUsage)`.
+using vk_oom_headroom_fn  = size_t (*)(void * userdata, size_t * out_uncredited_bytes);
 
-bool vk_oom_reclaimer_register(int device, vk_oom_reclaimer_fn callback, void * userdata);
+bool vk_oom_reclaimer_register(int device, vk_oom_reclaimer_fn callback, void * userdata,
+                               vk_oom_headroom_fn headroom = nullptr);
 bool vk_oom_reclaimer_unregister(int device, vk_oom_reclaimer_fn callback, void * userdata);
 // Suppresses invoking the OOM reclaimer on the calling thread while the tier itself allocates blocks.
 struct vk_oom_reclaimer_suppress {
@@ -28,6 +35,11 @@ struct vk_oom_reclaimer_suppress {
 int vk_backend_device_index(ggml_backend_t backend);
 ggml_backend_dev_t vk_device_from_index(int index);
 bool vk_device_is_rebar(int index);
+// Queries free/total bytes for the primary discrete DEVICE_LOCAL heap used by device buffers
+// (excluding secondary small BAR heaps on non-ReBAR GPUs). Returns false when unavailable or UMA.
+bool vk_device_primary_heap_memory(int index, size_t * free_bytes, size_t * total_bytes);
+// Queries raw VK_EXT_memory_budget (budget, usage) for the primary discrete DEVICE_LOCAL heap.
+bool vk_device_primary_heap_budget(int index, uint64_t * budget_bytes, uint64_t * usage_bytes);
 
 struct vk_prefill_scatter_item {
     size_t   down_offset;
