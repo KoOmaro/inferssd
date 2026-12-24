@@ -3,6 +3,7 @@
 #include "llama-batch.h"
 #include "llama-graph.h"
 #include "llama-memory.h"
+#include "ggml-gdn-replay.h"
 
 #include <map>
 #include <memory>
@@ -43,6 +44,7 @@ public:
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
 
     void clear(bool data) override;
+    void bind_backend(ggml_backend_t backend) override;
 
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
@@ -142,6 +144,10 @@ public:
 
         // tokens the state can still roll back by: the planes the last ubatch wrote, less the rollbacks since
         uint32_t  rs_max = 0;
+        // replay_mode history anchored to this physical row: total tokens cached in the last short ubatch
+        // and cumulative steps already materialized from its end
+        uint32_t  rs_last_ntok = 0;
+        uint32_t  rs_cum_back  = 0;
 
         std::set<llama_seq_id> seq_id;
 
@@ -181,6 +187,20 @@ public:
     std::vector<ggml_tensor *> p_l;
     std::vector<ggml_tensor *> r_l;
     std::vector<ggml_tensor *> s_l;
+
+    // Constant-plane strict-F32 GDN speculative rollback: 1 full state snapshot per row + per-token replay caches
+    bool replay_mode = false;
+    std::vector<ggml_tensor *> s_prev_l;
+    std::vector<ggml_tensor *> s_replay_kv_l;
+    std::vector<ggml_tensor *> s_replay_gb_l;
+    std::vector<ggml_tensor *> r_prev_l;
+    std::vector<ggml_tensor *> r_replay_x_l;
+    std::vector<int32_t> replay_gdn_layers;
+    ggml_backend_dev_t replay_dev = nullptr;
+    ggml_backend_t replay_backend = nullptr;
+    ggml_gdn_replay_fn replay_fn = nullptr;
+
+    void apply_pending_replay(bool sync = true, llama_seq_id target_seq_id = -1);
 
 private:
     const llm_arch        arch;
@@ -269,6 +289,13 @@ public:
     ggml_tensor * get_h_l(int32_t il) const;
     ggml_tensor * get_r_l(int32_t il) const;
     ggml_tensor * get_s_l(int32_t il) const;
+
+    bool          is_replay_mode() const;
+    ggml_tensor * get_s_prev_l(int32_t il) const;
+    ggml_tensor * get_s_replay_kv_l(int32_t il) const;
+    ggml_tensor * get_s_replay_gb_l(int32_t il) const;
+    ggml_tensor * get_r_prev_l(int32_t il) const;
+    ggml_tensor * get_r_replay_x_l(int32_t il) const;
 
     int32_t s_copy(int i) const;
 
