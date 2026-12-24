@@ -19,16 +19,13 @@ runs:
         BACKEND: ${{ inputs.backend }}
         GCS_BUCKET: ${{ inputs.gcs-bucket }}
       run: |
+        $safeBackend = $env:BACKEND -replace '[^A-Za-z0-9._-]', '_'
         "SCCACHE_GHA_ENABLED=false" >> $env:GITHUB_ENV
         "SCCACHE_BASEDIRS=$env:GITHUB_WORKSPACE;$env:RUNNER_TEMP" >> $env:GITHUB_ENV
-        if ($env:RUNNER_ENVIRONMENT -eq 'self-hosted') {
-          # Isolate sccache daemon ports across concurrent runner slots on the same Windows host.
-          $slotKey = "$($env:RUNNER_NAME):$($env:BACKEND)"
-          $hash = [System.Security.Cryptography.SHA256]::Create().ComputeHash(
-            [System.Text.Encoding]::UTF8.GetBytes($slotKey)
-          )
-          $port = 4230 + ([BitConverter]::ToUInt16($hash, 0) % 700)
-          "SCCACHE_SERVER_PORT=$port" >> $env:GITHUB_ENV
+        "SCCACHE_LOG=warn" >> $env:GITHUB_ENV
+        if ($env:RUNNER_ENVIRONMENT -ne 'self-hosted') {
+          $errorLog = Join-Path $env:RUNNER_TEMP "sccache-$safeBackend.log"
+          "SCCACHE_ERROR_LOG=$errorLog" >> $env:GITHUB_ENV
         }
         if ($env:RUNNER_ENVIRONMENT -eq 'self-hosted' -and $env:GCS_BUCKET) {
           "SCCACHE_GCS_BUCKET=$env:GCS_BUCKET" >> $env:GITHUB_ENV
@@ -56,3 +53,11 @@ runs:
       uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
       with:
         version: v0.21.0
+    - name: Reset persistent sccache server
+      if: runner.environment == 'self-hosted'
+      shell: pwsh
+      env:
+        BACKEND: ${{ inputs.backend }}
+        GCS_BUCKET: ${{ inputs.gcs-bucket }}
+      run: |
+        & "${{ github.action_path }}/reset-sccache.ps1" -Backend $env:BACKEND -GcsBucket $env:GCS_BUCKET
