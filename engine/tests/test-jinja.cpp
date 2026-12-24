@@ -482,6 +482,87 @@ static void test_expressions(testing & t) {
         {{"cond", true}},
         "yes"
     );
+
+    test_template(t, "unary minus after keyword",
+        "{{ 1 if false else -1 }},{{ not -1 }},{{ x and -2 }},{{ -3 if x }}",
+        {{"x", true}},
+        "-1,False,-2,-3"
+    );
+
+    test_template(t, "unary minus after elif",
+        "{% if false %}a{% elif -1 < 0 %}b{% endif %}",
+        json::object(),
+        "b"
+    );
+
+    test_template(t, "unary and binary sign",
+        "{{ -x }},{{ - 1 }},{{ --x }},{{ 1 - -x }},{{ 1 -1 }},{{ x -1 }},{{ [x, -1][-1] }},{{ +x }},{{ -x|abs }}",
+        {{"x", 3}},
+        "-3,-1,3,4,0,2,-1,3,3"
+    );
+
+    test_template(t, "slice up to a negated variable",
+        "{{ items[:-n]|join(',') }}",
+        {{"items", json::array({"a", "b", "c"})}, {"n", 1}},
+        "a,b"
+    );
+
+    test_template(t, "binary minus after keyword attribute",
+        "{{ a.else - 1 }}",
+        {{"a", {{"else", 3}}}},
+        "2"
+    );
+
+    test_template(t, "minimum signed integer literal",
+        "{{ -9223372036854775808 }},{{ 1 if false else -9223372036854775808 }},{{ +x }}",
+        {{"x", std::numeric_limits<int64_t>::min()}},
+        "-9223372036854775808,-9223372036854775808,-9223372036854775808"
+    );
+
+    if (!g_python_mode) {
+        t.test("positive minimum-int64 magnitude literal fails", [](testing & t) {
+            for (const std::string & tmpl : {
+                std::string("{{ 9223372036854775808 }}"),
+                std::string("{{ +9223372036854775808 }}"),
+                std::string("{{ -9223372036854775809 }}"),
+            }) {
+                bool threw = false;
+                try {
+                    jinja::lexer lexer;
+                    auto lexer_res = lexer.tokenize(tmpl);
+                    (void) jinja::parse_from_tokens(lexer_res);
+                } catch (const jinja::parser_exception &) {
+                    threw = true;
+                }
+                t.assert_true("out-of-range literal rejected: " + tmpl, threw);
+            }
+        });
+
+        t.test("unary minus overflow on minimum int64 variable", [](testing & t) {
+            const json vars = {{"x", std::numeric_limits<int64_t>::min()}};
+            for (const std::string & tmpl : {
+                std::string("{{ -x }}"),
+                std::string("{{ --9223372036854775808 }}"),
+            }) {
+                bool threw = false;
+                std::string msg;
+                try {
+                    jinja::lexer lexer;
+                    auto lexer_res = lexer.tokenize(tmpl);
+                    jinja::program ast = jinja::parse_from_tokens(lexer_res);
+                    jinja::context ctx(tmpl);
+                    jinja::global_from_json(ctx, vars, true);
+                    jinja::runtime runtime(ctx);
+                    (void) runtime.execute(ast);
+                } catch (const jinja::rethrown_exception & e) {
+                    threw = true;
+                    msg = e.what();
+                }
+                t.assert_true("negation overflow rejected: " + tmpl,
+                              threw && msg.find("overflow") != std::string::npos);
+            }
+        });
+    }
 }
 
 static void test_set_statement(testing & t) {
