@@ -127,10 +127,10 @@ static __device__ __forceinline__ void q8_0_run_k_range(
         int M, int N, int64_t x_row_stride_g,
         int m_tile, int kb_beg, int kb_end,
         float acc[BN / 8][4]) {
+    static_assert(BM == 64, "q8_0_run_k_range requires BM == 64");
     constexpr int NWARPS        = BM / 16;
     constexpr int X_ROW_BYTES   = 136;
-    constexpr bool USE_CG16     = (BM == 128);
-    constexpr int X_ROW_STRIDE  = USE_CG16 ? 160 : 144;
+    constexpr int X_ROW_STRIDE  = 144;
     constexpr int Y_BLK_BYTES   = sizeof(block_q8_1_mmq);
     constexpr int X_STAGE_BYTES = BM * X_ROW_STRIDE;
     constexpr int Y_STAGE_BYTES = BN * Y_BLK_BYTES;
@@ -142,91 +142,22 @@ static __device__ __forceinline__ void q8_0_run_k_range(
     const int group   = lane >> 2;
     const int sub     = lane & 3;
     const int m0      = m_tile * BM;
-    const bool x_16b_aligned = USE_CG16 && ((((uintptr_t) X) & 15u) == 0) && ((x_row_stride_g & 15) == 0);
+    const int half_w  = lane >> 4;
+    const int c8      = lane & 15;
 
     auto issue_stage = [&](int s, int kb) {
         uint8_t * sx = smem + s * STAGE_BYTES;
         uint8_t * sy = sx + X_STAGE_BYTES;
         const int64_t x_k_off = (int64_t) kb * X_ROW_BYTES;
-        if constexpr (USE_CG16) {
-            if (x_16b_aligned) {
-                const int odd = kb & 1;
-                constexpr int tot_x16 = BM * 8;
 #pragma unroll
-                for (int idx = tid; idx < tot_x16; idx += NWARPS * 32) {
-                    const int r   = idx >> 3;
-                    const int c16 = idx & 7;
-                    const int gr  = m0 + r;
-                    const int g_off = odd ? (8 + c16 * 16) : (c16 * 16);
-                    const int s_off = odd ? (16 + c16 * 16) : (c16 * 16);
-                    uint8_t * dst = sx + r * X_ROW_STRIDE + s_off;
-                    if (gr < M) {
-                        cp_async_cg_16(dst, X + (int64_t) gr * x_row_stride_g + x_k_off + g_off);
-                    } else {
-                        *reinterpret_cast<uint4 *>(dst) = make_uint4(0, 0, 0, 0);
-                    }
-                }
-#pragma unroll
-                for (int r = tid; r < BM; r += NWARPS * 32) {
-                    const int gr = m0 + r;
-                    const int g_off = odd ? 0 : 128;
-                    const int s_off = odd ? 8 : 128;
-                    uint8_t * dst = sx + r * X_ROW_STRIDE + s_off;
-                    if (gr < M) {
-                        cp_async_ca_8(dst, X + (int64_t) gr * x_row_stride_g + x_k_off + g_off);
-                    } else {
-                        *reinterpret_cast<uint2 *>(dst) = make_uint2(0, 0);
-                    }
-                }
-            } else {
-                const int half_w = lane >> 4;
-                const int c8     = lane & 15;
-#pragma unroll
-                for (int r0 = warp_id * 2; r0 < BM; r0 += NWARPS * 2) {
-                    const int r  = r0 + half_w;
-                    const int gr = m0 + r;
-                    uint8_t * dst = sx + r * X_ROW_STRIDE + c8 * 8;
-                    if (gr < M) {
-                        cp_async_ca_8(dst, X + (int64_t) gr * x_row_stride_g + x_k_off + c8 * 8);
-                    } else {
-                        *reinterpret_cast<uint2 *>(dst) = make_uint2(0, 0);
-                    }
-                }
-#pragma unroll
-                for (int r = tid; r < BM; r += NWARPS * 32) {
-                    const int gr = m0 + r;
-                    uint8_t * dst = sx + r * X_ROW_STRIDE + 128;
-                    if (gr < M) {
-                        cp_async_ca_8(dst, X + (int64_t) gr * x_row_stride_g + x_k_off + 128);
-                    } else {
-                        *reinterpret_cast<uint2 *>(dst) = make_uint2(0, 0);
-                    }
-                }
-            }
-        } else {
-            const int half_w = lane >> 4;
-            const int c8     = lane & 15;
-#pragma unroll
-            for (int r0 = warp_id * 2; r0 < BM; r0 += NWARPS * 2) {
-                const int r  = r0 + half_w;
-                const int gr = m0 + r;
-                uint8_t * dst = sx + r * X_ROW_STRIDE + c8 * 8;
-                if (gr < M) {
-                    cp_async_ca_8(dst, X + (int64_t) gr * x_row_stride_g + x_k_off + c8 * 8);
-                } else {
-                    *reinterpret_cast<uint2 *>(dst) = make_uint2(0, 0);
-                }
-            }
-#pragma unroll
-            for (int r = tid; r < BM; r += NWARPS * 32) {
-                const int gr = m0 + r;
-                uint8_t * dst = sx + r * X_ROW_STRIDE + 128;
-                if (gr < M) {
-                    cp_async_ca_8(dst, X + (int64_t) gr * x_row_stride_g + x_k_off + 128);
-                } else {
-                    *reinterpret_cast<uint2 *>(dst) = make_uint2(0, 0);
-                }
-            }
+        for (int r0 = warp_id * 2; r0 < BM; r0 += NWARPS * 2) {
+            const int r  = r0 + half_w;
+            const int gr = (m0 + r < M) ? (m0 + r) : (M - 1);
+            cp_async_ca_8(sx + r * X_ROW_STRIDE + c8 * 8, X + (int64_t) gr * x_row_stride_g + x_k_off + c8 * 8);
+        }
+        if (tid < BM) {
+            const int gr = (m0 + tid < M) ? (m0 + tid) : (M - 1);
+            cp_async_ca_8(sx + tid * X_ROW_STRIDE + 128, X + (int64_t) gr * x_row_stride_g + x_k_off + 128);
         }
         const uint8_t * src_y = reinterpret_cast<const uint8_t *>(Y + (int64_t) kb * N);
         const int total_u4 = (N * Y_BLK_BYTES) >> 4;
@@ -251,9 +182,8 @@ static __device__ __forceinline__ void q8_0_run_k_range(
 
         const uint8_t * sx  = smem + stage * STAGE_BYTES;
         const uint8_t * sy  = sx + X_STAGE_BYTES;
-        const int row_shift = x_16b_aligned ? ((kb & 1) << 3) : 0;
-        const uint8_t * sr0 = sx + (warp_id * 16 + group) * X_ROW_STRIDE + row_shift;
-        const uint8_t * sr1 = sx + (warp_id * 16 + group + 8) * X_ROW_STRIDE + row_shift;
+        const uint8_t * sr0 = sx + (warp_id * 16 + group) * X_ROW_STRIDE;
+        const uint8_t * sr1 = sx + (warp_id * 16 + group + 8) * X_ROW_STRIDE;
 
         q8_0_compute_block<BN, 0>(sr0, sr1, sy, 0, group, sub, acc);
         q8_0_compute_block<BN, 1>(sr0, sr1, sy, 1, group, sub, acc);
@@ -261,7 +191,9 @@ static __device__ __forceinline__ void q8_0_run_k_range(
         q8_0_compute_block<BN, 1>(sr0, sr1, sy, 3, group, sub, acc);
 
         stage ^= 1;
-        __syncthreads();
+        if (kb + 1 < kb_end) {
+            __syncthreads();
+        }
     }
 }
 
@@ -322,21 +254,108 @@ void q8_0_gemm_fast_splitk(
 #endif
 }
 
-static __global__ void q8_0_splitk_reduce_kernel(
+// Coalesced float4 1D split-K reduction for contiguous destinations (d_col_stride == M).
+static __global__ void q8_0_splitk_reduce_1d_vec4_kernel(
         const float * __restrict__ tmp_splitk,
         float * __restrict__ D,
-        int M, int N, int64_t d_col_stride, int split_k) {
-    const int64_t total = (int64_t) M * (int64_t) N;
-    const int64_t idx   = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= total) { return; }
-    const int c = (int) (idx / M);
-    const int r = (int) (idx - (int64_t) c * M);
-    const size_t slice = (size_t) M * (size_t) N;
+        int total4, int split_k) {
+    const int idx = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    if (idx >= total4) {
+        return;
+    }
+    const size_t slice4 = (size_t) total4;
+    const float4 * tmp4 = reinterpret_cast<const float4 *>(tmp_splitk);
+    float4 sum = tmp4[idx];
+#pragma unroll 4
+    for (int s = 1; s < split_k; ++s) {
+        const float4 v = tmp4[(size_t) s * slice4 + idx];
+        sum.x += v.x;
+        sum.y += v.y;
+        sum.z += v.z;
+        sum.w += v.w;
+    }
+    reinterpret_cast<float4 *>(D)[idx] = sum;
+}
+
+// Coalesced scalar 1D split-K reduction for contiguous destinations (d_col_stride == M).
+// Avoids 64-bit division and 2D per-column tail padding when vectorization would under-fill SMs.
+static __global__ void q8_0_splitk_reduce_1d_kernel(
+        const float * __restrict__ tmp_splitk,
+        float * __restrict__ D,
+        int total, int split_k) {
+    const int idx = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    if (idx >= total) {
+        return;
+    }
+    const size_t slice = (size_t) total;
     float sum = tmp_splitk[idx];
+#pragma unroll 4
     for (int s = 1; s < split_k; ++s) {
         sum += tmp_splitk[(size_t) s * slice + idx];
     }
+    D[idx] = sum;
+}
+
+// Scalar 2D-grid split-K reduction fallback for strided destinations (d_col_stride != M).
+static __global__ void q8_0_splitk_reduce_2d_kernel(
+        const float * __restrict__ tmp_splitk,
+        float * __restrict__ D,
+        int M, int N, int64_t d_col_stride, int split_k) {
+    const int c = (int) blockIdx.y;
+    const int r = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    if (r >= M) {
+        return;
+    }
+    const size_t slice = (size_t) M * (size_t) N;
+    const size_t base  = (size_t) c * (size_t) M + (size_t) r;
+    float sum = tmp_splitk[base];
+#pragma unroll 4
+    for (int s = 1; s < split_k; ++s) {
+        sum += tmp_splitk[(size_t) s * slice + base];
+    }
     D[(int64_t) c * d_col_stride + r] = sum;
+}
+
+static inline int choose_splitk_reduce_bdim(int64_t rows, int64_t cols, int nsm) {
+    // Start from 256 threads (matching standard MMQ / 1D reduce) and halve down to 1 warp
+    // (32 threads) while the grid has fewer blocks than device SMs.
+    int bdim = 256;
+    while (bdim > 32 && ((rows + bdim - 1) / bdim) * cols < (int64_t) nsm) {
+        bdim >>= 1;
+    }
+    return bdim;
+}
+
+static inline void launch_splitk_reduce(
+        const float * tmp_splitk, float * dst,
+        int M, int N, int64_t d_col_stride, int split_k, int nsm, cudaStream_t stream) {
+    if (M <= 0 || N <= 0) {
+        return;
+    }
+    const int64_t total = (int64_t) M * (int64_t) N;
+    if (d_col_stride == M && total <= INT32_MAX) {
+        // Use float4 vectorization only once each SM receives at least one full 256-thread block
+        // of float4 vectors; below that, scalar 1D keeps 4x more warps in flight to hide latency.
+        const bool vec4_ok =
+            ((total & 3) == 0) &&
+            ((((uintptr_t) dst) & 15u) == 0u) &&
+            ((((uintptr_t) tmp_splitk) & 15u) == 0u) &&
+            ((total >> 2) >= (int64_t) nsm * 256);
+        if (vec4_ok) {
+            const int total4 = (int) (total >> 2);
+            const int bdim   = 256;
+            const int rgrid  = (total4 + bdim - 1) / bdim;
+            q8_0_splitk_reduce_1d_vec4_kernel<<<rgrid, bdim, 0, stream>>>(tmp_splitk, dst, total4, split_k);
+        } else {
+            const int bdim  = choose_splitk_reduce_bdim(total, 1, nsm);
+            const int rgrid = (int) ((total + bdim - 1) / bdim);
+            q8_0_splitk_reduce_1d_kernel<<<rgrid, bdim, 0, stream>>>(tmp_splitk, dst, (int) total, split_k);
+        }
+        return;
+    }
+    const int bdim = choose_splitk_reduce_bdim(M, N, nsm);
+    const dim3 rgrid((M + bdim - 1) / bdim, N, 1);
+    q8_0_splitk_reduce_2d_kernel<<<rgrid, bdim, 0, stream>>>(tmp_splitk, dst, M, N, d_col_stride, split_k);
 }
 
 static inline constexpr bool q8_0_fast_bn_supported(int bn) {
@@ -365,7 +384,7 @@ template <int BN>
 static inline void launch_q8_0_fast_split_k(
         const void * x, const void * y, float * dst, float * tmp_splitk,
         int M, int N, int K, int64_t x_row_stride_bytes, int64_t d_col_stride,
-        int grid_x, int split_k, size_t smem, cudaStream_t stream) {
+        int grid_x, int split_k, int nsm, size_t smem, cudaStream_t stream) {
     CUDA_SET_SHARED_MEMORY_LIMIT((q8_0_gemm_fast_splitk<64, BN, 2>), smem);
     q8_0_gemm_fast_splitk<64, BN, 2><<<dim3(grid_x, split_k, 1), 128, smem, stream>>>(
         reinterpret_cast<const uint8_t *>(x),
@@ -373,9 +392,7 @@ static inline void launch_q8_0_fast_split_k(
         dst, split_k > 1 ? tmp_splitk : nullptr, M, N, K, x_row_stride_bytes, d_col_stride, split_k);
     if (split_k > 1) {
         CUDA_CHECK(cudaGetLastError());
-        const int64_t total = (int64_t) M * (int64_t) N;
-        const int rgrid = (int) ((total + 255) / 256);
-        q8_0_splitk_reduce_kernel<<<rgrid, 256, 0, stream>>>(tmp_splitk, dst, M, N, d_col_stride, split_k);
+        launch_splitk_reduce(tmp_splitk, dst, M, N, d_col_stride, split_k, nsm, stream);
     }
 }
 

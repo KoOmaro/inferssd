@@ -4465,6 +4465,52 @@ static inline mmq_launch_plan mmq_make_launch_plan(const int id, const mmq_plan_
     plan.scratch_elems = plan.fixup_needed ? (size_t) plan.grid_x * (size_t) mmq_x * (size_t) mmq_y : 0;
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    auto plan_bm64_split_k = [&](mmq_launch_mode mode, int n_kb, int mb_sm, size_t smem) {
+        const int nty64   = (int) ((in.nrows_x + 63) / 64);
+        // 2-stage cp.async double-buffered pipeline needs >= 2 K-tiles per CTA to overlap prefetch and MMA.
+        const int sk_pipe = std::max(1, n_kb / 2);
+        // Target up to 2 resident 4-warp blocks/SM (= 8 warps/SM, matching standard 8-warp MMQ)
+        // so split-K saturates SM schedulers without over-splitting K into excessive partial buffers
+        // that thrash smaller L2 caches (e.g. 6 MiB on GA102) and inflate reduction traffic.
+        const int mb_target = std::min(2, std::max(1, mb_sm));
+        const size_t fixup_cap_elems = (size_t) nsm * (size_t) get_mmq_x_max_host(cc) * (size_t) mmq_y;
+        const size_t mn = (size_t) in.nrows_x * (size_t) in.ncols_dst;
+        int sk = 1;
+        if (sk_pipe > 1) {
+            const int sk_wave = std::max(1, (mb_target * nsm) / nty64);
+            const int sk_pool = (mn > 0) ? (int) std::max<size_t>(1, fixup_cap_elems / mn) : 1;
+            sk = std::min({sk_wave, sk_pipe, sk_pool});
+            // Trim redundant splits that do not reduce the worst-case K-tiles per CTA.
+            while (sk > 1 && ((n_kb + sk - 1) / sk) == ((n_kb + (sk - 1) - 1) / (sk - 1))) {
+                --sk;
+            }
+            // Do not split beyond 1 block/SM when each CTA drops to <= 2 128-K activation tiles
+            // without reducing worst-case K-tiles per SM (doubled activation reads and reduction
+            // slices regress narrow Q8_0 projections).
+            const int n_k128   = (int) (in.ncols_x >> 7);
+            const int sk_wave1 = std::max(1, nsm / nty64);
+            if (sk > sk_wave1 && (n_k128 + sk - 1) / sk <= 2) {
+                const int w_cur = ((nty64 * sk + nsm - 1) / nsm) * ((n_kb + sk - 1) / sk);
+                const int w_1   = ((nty64 * sk_wave1 + nsm - 1) / nsm) * ((n_kb + sk_wave1 - 1) / sk_wave1);
+                if (w_cur >= w_1) {
+                    sk = sk_wave1;
+                    while (sk > 1 && ((n_kb + sk - 1) / sk) == ((n_kb + (sk - 1) - 1) / (sk - 1))) {
+                        --sk;
+                    }
+                }
+            }
+        }
+        plan.mode          = mode;
+        plan.grid_x        = nty64;
+        plan.split_k       = sk;
+        plan.fixup_needed  = (sk > 1);
+        plan.smem_bytes    = smem;
+        plan.scratch_elems = (sk > 1) ? (size_t) sk * mn : 0;
+    };
+
+    // Use BM=64 split-K when standard 128-row tiles fill at most a quarter of an SM wave
+    // (4 * plan.nty <= nsm, so BM=64 fills at most half an SM wave and split-K adds parallelism
+    // with <= 2 blocks/SM target occupancy and coalesced split-K reduction).
     if constexpr (type == GGML_TYPE_Q4_K && ggml_cuda_q4_k_fast::q4_k_fast_bn_supported(mmq_x)) {
         const bool q4k_fast_eligible =
             GGML_CUDA_CC_IS_NVIDIA(cc) &&
@@ -4480,27 +4526,11 @@ static inline mmq_launch_plan mmq_make_launch_plan(const int id, const mmq_plan_
             (in.x == nullptr || (((uintptr_t) in.x) & 15u) == 0u) &&
             (in.y == nullptr || (((uintptr_t) in.y) & 15u) == 0u);
 
-        if (q4k_fast_eligible && 6 * plan.nty <= nsm) {
-            const int n_kb256 = (int) (in.ncols_x >> 8);
-            const int sk_pipe = std::max(1, n_kb256 / 2);
-            const int nty64   = (int) ((in.nrows_x + 63) / 64);
-            const size_t fixup_cap_elems = (size_t) nsm * (size_t) get_mmq_x_max_host(cc) * (size_t) mmq_y;
+        if (q4k_fast_eligible && 4 * plan.nty <= nsm) {
             const size_t smem = ggml_cuda_q4_k_fast::q4_k_fast_smem_bytes(64, mmq_x);
             if (smem <= smpbo) {
                 const int mb_sm = ggml_cuda_q4_k_fast::q4_k_fast_bm64_max_blocks_per_sm<mmq_x>(id, smem);
-                int sk = 1;
-                if (sk_pipe > 1) {
-                    const int sk_wave = std::max(1, (mb_sm * nsm) / nty64);
-                    const size_t mn   = (size_t) in.nrows_x * (size_t) in.ncols_dst;
-                    const int sk_pool = (mn > 0) ? (int) std::max<size_t>(1, fixup_cap_elems / mn) : 1;
-                    sk = std::min({sk_wave, sk_pipe, sk_pool});
-                }
-                plan.mode          = MMQ_LAUNCH_Q4_K_FAST_SPLIT_K;
-                plan.grid_x        = nty64;
-                plan.split_k       = sk;
-                plan.fixup_needed  = (sk > 1);
-                plan.smem_bytes    = smem;
-                plan.scratch_elems = (sk > 1) ? (size_t) sk * (size_t) in.nrows_x * (size_t) in.ncols_dst : 0;
+                plan_bm64_split_k(MMQ_LAUNCH_Q4_K_FAST_SPLIT_K, (int) (in.ncols_x >> 8), mb_sm, smem);
             }
         }
     }
@@ -4519,37 +4549,11 @@ static inline mmq_launch_plan mmq_make_launch_plan(const int id, const mmq_plan_
             (in.x == nullptr || (((uintptr_t) in.x) & 7u) == 0u) &&
             (in.y == nullptr || (((uintptr_t) in.y) & 15u) == 0u);
 
-        if (q8_fast_eligible) {
-            const int n_kb128 = (int) (in.ncols_x >> 7);
-            // 2-stage cp.async double-buffered pipeline needs >= 2 K-tiles per CTA to overlap prefetch and MMA.
-            const int sk_pipe = std::max(1, n_kb128 / 2);
-            const int nty64   = (int) ((in.nrows_x + 63) / 64);
-            const size_t fixup_cap_elems = (size_t) nsm * (size_t) get_mmq_x_max_host(cc) * (size_t) mmq_y;
-
-            // Use BM=64 only when the standard 128-row tiles cover at most one-sixth of an SM
-            // wave. This leaves at least six SMs per tile on average, though short K can limit
-            // how many CTAs have work. At K=2048 and N=16 or 24 on 82-SM Ampere, BM=64 was
-            // faster at M=1600 and 1664 but slower at M=2496. Keep standard MMQ above the
-            // cutoff to avoid the extra activation loads and split-K reduction as the number
-            // of row tiles grows.
-            if (6 * plan.nty <= nsm) {
-                const size_t smem = ggml_cuda_q8_fast::q8_0_fast_smem_bytes(64, mmq_x);
-                if (smem <= smpbo) {
-                    const int mb_sm = ggml_cuda_q8_fast::q8_0_fast_bm64_max_blocks_per_sm<mmq_x>(id, smem);
-                    int sk = 1;
-                    if (sk_pipe > 1) {
-                        const int sk_wave = std::max(1, (mb_sm * nsm) / nty64);
-                        const size_t mn   = (size_t) in.nrows_x * (size_t) in.ncols_dst;
-                        const int sk_pool = (mn > 0) ? (int) std::max<size_t>(1, fixup_cap_elems / mn) : 1;
-                        sk = std::min({sk_wave, sk_pipe, sk_pool});
-                    }
-                    plan.mode          = MMQ_LAUNCH_Q8_FAST_SPLIT_K;
-                    plan.grid_x        = nty64;
-                    plan.split_k       = sk;
-                    plan.fixup_needed  = (sk > 1);
-                    plan.smem_bytes    = smem;
-                    plan.scratch_elems = (sk > 1) ? (size_t) sk * (size_t) in.nrows_x * (size_t) in.ncols_dst : 0;
-                }
+        if (q8_fast_eligible && 4 * plan.nty <= nsm) {
+            const size_t smem = ggml_cuda_q8_fast::q8_0_fast_smem_bytes(64, mmq_x);
+            if (smem <= smpbo) {
+                const int mb_sm = ggml_cuda_q8_fast::q8_0_fast_bm64_max_blocks_per_sm<mmq_x>(id, smem);
+                plan_bm64_split_k(MMQ_LAUNCH_Q8_FAST_SPLIT_K, (int) (in.ncols_x >> 7), mb_sm, smem);
             }
         }
     }
@@ -4775,21 +4779,23 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     }
     if constexpr (type == GGML_TYPE_Q4_K && ggml_cuda_q4_k_fast::q4_k_fast_bn_supported(mmq_x)) {
         if (plan.mode == MMQ_LAUNCH_Q4_K_FAST_SPLIT_K) {
+            const int nsm = ggml_cuda_info().devices[id].nsm;
             ggml_cuda_q4_k_fast::launch_q4_k_fast_split_k<mmq_x>(
                 args.x, args.y, args.dst, tmp_fixup.ptr,
                 (int) args.nrows_x, (int) args.ncols_dst, (int) args.ncols_x,
                 args.stride_row_x * (int64_t) sizeof(block_q4_K),
-                args.nrows_dst, plan.grid_x, plan.split_k, plan.smem_bytes, stream);
+                args.nrows_dst, plan.grid_x, plan.split_k, nsm, plan.smem_bytes, stream);
             return;
         }
     }
     if constexpr (type == GGML_TYPE_Q8_0 && ggml_cuda_q8_fast::q8_0_fast_bn_supported(mmq_x)) {
         if (plan.mode == MMQ_LAUNCH_Q8_FAST_SPLIT_K) {
+            const int nsm = ggml_cuda_info().devices[id].nsm;
             ggml_cuda_q8_fast::launch_q8_0_fast_split_k<mmq_x>(
                 args.x, args.y, args.dst, tmp_fixup.ptr,
                 (int) args.nrows_x, (int) args.ncols_dst, (int) args.ncols_x,
                 plan_in.stride_row_x_bytes, args.nrows_dst,
-                plan.grid_x, plan.split_k, plan.smem_bytes, stream);
+                plan.grid_x, plan.split_k, nsm, plan.smem_bytes, stream);
             return;
         }
     }
