@@ -510,8 +510,8 @@ if (UNIX)
     inferssd_ci_test(test-ssd-host-prefault ssd_host_prefault)
 endif()
 
-# The arbiter over the native budget sources (macOS, Windows) on this machine.
-if (APPLE OR WIN32)
+# The arbiter over the native budget sources (macOS, Windows, FreeBSD) on this machine.
+if (APPLE OR WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")
     add_executable(test-ssd-host-budget ssd/test-ssd-host-budget.cpp)
     target_include_directories(test-ssd-host-budget PRIVATE ../ggml/src)
     target_link_libraries(test-ssd-host-budget PRIVATE ggml-ssd-host)
@@ -1455,7 +1455,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
 
         add_executable(test-fa-sparse-idx ssd/test-fa-sparse-idx.cpp)
         target_include_directories(test-fa-sparse-idx PRIVATE ../src ../ggml/src)
-        target_link_libraries(test-fa-sparse-idx PRIVATE llama ggml-cpu)
+        target_link_libraries(test-fa-sparse-idx PRIVATE llama ggml-cpu Threads::Threads)
         target_compile_features(test-fa-sparse-idx PRIVATE cxx_std_17)
         add_test(NAME fa_sparse_idx COMMAND test-fa-sparse-idx)
         inferssd_ci_test(test-fa-sparse-idx fa_sparse_idx)
