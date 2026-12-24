@@ -455,6 +455,15 @@ target_include_directories(test-vulkan-vram-tier PRIVATE ../ggml/src ../ggml/src
 target_link_libraries(test-vulkan-vram-tier PRIVATE ggml ggml-ssd)
 add_test(NAME vulkan_vram_tier COMMAND test-vulkan-vram-tier)
 
+# Native Vulkan dense weight streaming transport fixture (owned discrete GPU; not in ctest).
+# Build with `cmake --build <build> --target test-ssd-dense-stream-vulkan` and run `<build>/bin/test-ssd-dense-stream-vulkan`.
+if (GGML_VULKAN AND LLAMA_SSD_STORE AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
+    add_executable(test-ssd-dense-stream-vulkan ssd/test-vulkan-dense-stream.cpp)
+    target_compile_features(test-ssd-dense-stream-vulkan PRIVATE cxx_std_17)
+    target_include_directories(test-ssd-dense-stream-vulkan PRIVATE ../src ../include ../ggml/src)
+    target_link_libraries(test-ssd-dense-stream-vulkan PRIVATE llama ggml ggml-cpu ggml-ssd)
+endif()
+
 if (GGML_METAL AND LLAMA_SSD_STORE)
     # The hosted Metal GPU lacks the SIMD-group reduction needed for Q8_0 MUL_MAT.
     # On a unified Metal GPU with that support, run bin/test-ssd-dense-stream-metal from the build directory.
