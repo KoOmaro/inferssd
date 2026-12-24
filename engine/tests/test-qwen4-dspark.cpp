@@ -836,6 +836,16 @@ bool test_ngram_and_paired_dispatch(
     return true;
 }
 
+// These shared-head DFlash fixtures can stage contiguous token rows. A device
+// may support GET_ROWS but leave the output projection on the CPU.
+bool cpu_can_use_shared_output(const llama_model * target) {
+    ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    auto accessible = [cpu](const ggml_tensor * t) {
+        return cpu && t && t->buffer && ggml_backend_dev_supports_buft(cpu, ggml_backend_buffer_get_type(t->buffer));
+    };
+    return accessible(target->output) && (!target->output_s || accessible(target->output_s));
+}
+
 bool test_draft_device_selection(
         const char * label,
         llama_model * tgt_model,
@@ -868,16 +878,7 @@ bool test_draft_device_selection(
         return false;
     }
 
-    ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
-    auto borrowed_needs_non_cpu = [&](const ggml_tensor * t) {
-        if (!t || !t->buffer) {
-            return false;
-        }
-        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(t->buffer);
-        return !cpu_dev || !ggml_backend_dev_supports_buft(cpu_dev, buft);
-    };
-    const bool expect_reject_cpu_only_draft =
-            borrowed_needs_non_cpu(tgt_model->tok_embd) || borrowed_needs_non_cpu(tgt_model->output);
+    const bool expect_accept = cpu_can_use_shared_output(tgt_model);
 
     common_params_speculative sparams;
     sparams.type = COMMON_SPECULATIVE_TYPE_NONE;
@@ -892,13 +893,13 @@ bool test_draft_device_selection(
     sparams.draft.cparams.n_threads_batch = 2;
 
     common_speculative * spec = common_speculative_init(sparams, tgt_ctx);
-    const bool ok = expect_reject_cpu_only_draft ? (spec == nullptr) : (spec != nullptr);
+    const bool ok = (spec != nullptr) == expect_accept;
     if (!ok) {
-        std::fprintf(stderr, "[%s] unexpected result for CPU-only draft with %s borrowed weights\n",
-                label, expect_reject_cpu_only_draft ? "non-CPU" : "CPU-accessible");
+        std::fprintf(stderr, "[%s] unexpected result for CPU-only draft with %s shared output\n",
+                label, expect_accept ? "accessible" : "inaccessible");
     } else {
         std::printf("[PASS] %s (cpu-only draft %s)\n",
-                label, expect_reject_cpu_only_draft ? "rejected for non-CPU borrowed weight" : "accepted for CPU-accessible borrowed weight");
+                label, expect_accept ? "accepted for accessible shared output" : "rejected for inaccessible shared output");
     }
 
     common_speculative_free(spec);
@@ -2856,6 +2857,270 @@ bool test_dflash_tensor_scales(
                     std::fprintf(stderr, "[%s] split-placement output.scale check failed (shared_rejected=%d own_accepted=%d)\n",
                             label, shared_ctx == nullptr, own_ctx != nullptr);
                     return false;
+                }
+
+                // Case 4 (F3): Homed GPU Muse Glimmer target (ample VRAM promotes tok_embd onto GPU)
+                // paired with CPU-only (--spec-draft-device none) DFlash drafts. A CPU-only own-output
+                // draft must initialize and decode numerically identical logits by staging borrowed
+                // target->tok_embd rows on host. A CPU-only shared-head draft additionally needs
+                // access to the actual output buffer selected for the target.
+                const auto own_mg_path = tmp / "dflash-scale-own-mg.gguf";
+                drafter_spec s_own_mg;
+                s_own_mg.with_own_output = true;
+                s_own_mg.target_layers   = { 0, 1 };
+                if (!write_drafter_gguf(own_mg_path, s_own_mg)) {
+                    std::fprintf(stderr, "[%s] failed to write own-output Muse Glimmer draft fixture\n", label);
+                    return false;
+                }
+
+                llama_model_params mp_cpu_ref = llama_model_default_params();
+                mp_cpu_ref.n_gpu_layers = 0;
+                llama_model * mg_cpu_ref = llama_model_load_from_file(mg_base_path.string().c_str(), mp_cpu_ref);
+                std::vector<float> logits_own_mg_ref;
+                if (!mg_cpu_ref || !eval_dflash_logits(label, mg_cpu_ref, own_mg_path, /*ngl=*/0, false, false, logits_own_mg_ref)) {
+                    std::fprintf(stderr, "[%s] failed to compute CPU reference logits for own-output Muse Glimmer draft\n", label);
+                    if (mg_cpu_ref) llama_model_free(mg_cpu_ref);
+                    return false;
+                }
+                llama_model_free(mg_cpu_ref);
+
+                size_t gpu_free = 0, gpu_total = 0;
+                ggml_backend_dev_memory(gpu_dev, &gpu_free, &gpu_total);
+
+                llama_model_params mp_homed = llama_model_default_params();
+                mp_homed.n_gpu_layers = ngl;
+                mp_homed.ssd_homes    = true;
+                llama_model * mg_homed = llama_model_load_from_file(mg_base_path.string().c_str(), mp_homed);
+                if (!mg_homed || !mg_homed->tok_embd || !mg_homed->tok_embd->buffer) {
+                    std::fprintf(stderr, "[%s] failed to load homed GPU Muse Glimmer target\n", label);
+                    if (mg_homed) llama_model_free(mg_homed);
+                    return false;
+                }
+                const bool tok_is_non_cpu =
+                        !cpu_dev || !ggml_backend_dev_supports_buft(cpu_dev, ggml_backend_buffer_get_type(mg_homed->tok_embd->buffer));
+                if (gpu_free >= (size_t(5) << 30) && !tok_is_non_cpu) {
+                    std::fprintf(stderr, "[%s] expected homed GPU Muse Glimmer tok_embd to promote to non-CPU GPU buffer (free=%zu MiB)\n",
+                            label, gpu_free >> 20);
+                    llama_model_free(mg_homed);
+                    return false;
+                }
+
+                llama_context_params tc4 = llama_context_default_params();
+                tc4.n_ctx = 64; tc4.n_batch = 32; tc4.n_ubatch = 32;
+                tc4.n_seq_max = 1; tc4.n_threads = 2; tc4.n_threads_batch = 2;
+                llama_context * homed_tgt_ctx = llama_init_from_model(mg_homed, tc4);
+                llama_model * dft_shared_cpu4 = llama_model_load_from_file(sh_base_path.string().c_str(), mp_cpu_dft);
+                llama_model * dft_own_cpu4    = llama_model_load_from_file(own_mg_path.string().c_str(),  mp_cpu_dft);
+                if (!homed_tgt_ctx || !dft_shared_cpu4 || !dft_own_cpu4) {
+                    std::fprintf(stderr, "[%s] failed to set up homed GPU target / CPU-only drafts\n", label);
+                    if (dft_shared_cpu4) llama_model_free(dft_shared_cpu4);
+                    if (dft_own_cpu4)    llama_model_free(dft_own_cpu4);
+                    if (homed_tgt_ctx)   llama_free(homed_tgt_ctx);
+                    llama_model_free(mg_homed);
+                    return false;
+                }
+
+                llama_context_params dc4 = tc4;
+                dc4.ctx_other = homed_tgt_ctx;
+                llama_context * shared_ctx4 = llama_init_from_model(dft_shared_cpu4, dc4);
+                llama_context * own_ctx4    = llama_init_from_model(dft_own_cpu4,    dc4);
+                const bool expect_shared = cpu_can_use_shared_output(mg_homed);
+                bool f3_ok = ((shared_ctx4 != nullptr) == expect_shared) && (own_ctx4 != nullptr);
+                if (f3_ok) {
+                    // Run feature fusion + two token draft passes (verifying staged borrowed rows + graph reuse).
+                    const int32_t n_ctx_tok = 2;
+                    const int32_t n_embd_inp = (int32_t) llama_model_target_layer_ids_n(dft_own_cpu4) * llama_model_n_embd(dft_own_cpu4);
+                    std::vector<float> feats((size_t) n_ctx_tok * (size_t) n_embd_inp);
+                    for (size_t i = 0; i < feats.size(); ++i) {
+                        feats[i] = 0.25f * std::sin(0.17f * (float) (i + 1));
+                    }
+                    const int32_t n_pos_e = 4;
+                    std::vector<llama_pos> pos_embd((size_t) n_ctx_tok * (size_t) n_pos_e, 0);
+                    for (int32_t j = 0; j < n_pos_e; ++j) {
+                        pos_embd[j * n_ctx_tok + 0] = 0;
+                        pos_embd[j * n_ctx_tok + 1] = 1;
+                    }
+                    std::vector<int32_t>        n_seq_e  = { 1, 1 };
+                    llama_seq_id                seq0     = 0;
+                    std::vector<llama_seq_id *> seq_e    = { &seq0, &seq0 };
+                    std::vector<int8_t>         logits_e = { 0, 0 };
+
+                    llama_batch embd_batch = {};
+                    embd_batch.n_tokens = n_ctx_tok;
+                    embd_batch.embd     = feats.data();
+                    embd_batch.pos      = pos_embd.data();
+                    embd_batch.n_seq_id = n_seq_e.data();
+                    embd_batch.seq_id   = seq_e.data();
+                    embd_batch.logits   = logits_e.data();
+
+                    f3_ok = (llama_decode(own_ctx4, embd_batch) == 0);
+
+                    llama_batch tok_batch = llama_batch_init(4, 0, 1);
+                    common_batch_add(tok_batch, 3, 2, { 0 }, false);
+                    common_batch_add(tok_batch, 7, 3, { 0 }, true);
+                    if (f3_ok) {
+                        f3_ok = (llama_decode(own_ctx4, tok_batch) == 0);
+                    }
+                    if (f3_ok) {
+                        const float * got = llama_get_logits_ith(own_ctx4, tok_batch.n_tokens - 1);
+                        std::vector<float> logits_got(got, got + kVocab);
+                        const float diff_f3 = max_abs_diff(logits_own_mg_ref, logits_got);
+                        if (!(diff_f3 < 1e-4f)) {
+                            std::fprintf(stderr, "[%s] homed GPU target + CPU-only own-output DFlash logit mismatch: diff=%.6g\n",
+                                    label, diff_f3);
+                            f3_ok = false;
+                        }
+                    }
+                    // Second token batch at same size exercises graph reuse with staged borrowed rows.
+                    if (f3_ok) {
+                        llama_batch tok_batch2 = llama_batch_init(4, 0, 1);
+                        common_batch_add(tok_batch2, 5, 4, { 0 }, false);
+                        common_batch_add(tok_batch2, 9, 5, { 0 }, true);
+                        f3_ok = (llama_decode(own_ctx4, tok_batch2) == 0);
+                        llama_batch_free(tok_batch2);
+                    }
+                    llama_batch_free(tok_batch);
+                }
+
+                if (shared_ctx4) llama_free(shared_ctx4);
+                if (own_ctx4)    llama_free(own_ctx4);
+                llama_model_free(dft_shared_cpu4);
+                llama_model_free(dft_own_cpu4);
+                llama_free(homed_tgt_ctx);
+                llama_model_free(mg_homed);
+                if (!f3_ok) {
+                    std::fprintf(stderr, "[%s] homed GPU Muse Glimmer + CPU-only DFlash check failed (expected_shared=%d shared_accepted=%d own_accepted=%d)\n",
+                            label, expect_shared, shared_ctx4 != nullptr, own_ctx4 != nullptr);
+                    return false;
+                }
+
+                // Case 4b (F3 shared-head + CPU-overridden output): Homed GPU Muse Glimmer target
+                // with `^output\.weight$=CPU` override promotes tok_embd onto GPU while keeping
+                // output.weight CPU-accessible. A CPU-only shared-head draft (no output_s) must
+                // initialize and match CPU reference logits by staging borrowed tok_embd rows,
+                // while a target with GPU output.scale must still reject the CPU-only shared draft.
+                if (cpu_dev) {
+                    llama_model_params mp_cpu_sh_ref = llama_model_default_params();
+                    mp_cpu_sh_ref.n_gpu_layers = 0;
+                    llama_model * mg_cpu_sh_ref = llama_model_load_from_file(mg_base_path.string().c_str(), mp_cpu_sh_ref);
+                    std::vector<float> logits_sh_mg_ref;
+                    if (!mg_cpu_sh_ref || !eval_dflash_logits(label, mg_cpu_sh_ref, sh_base_path, /*ngl=*/0, false, false, logits_sh_mg_ref)) {
+                        std::fprintf(stderr, "[%s] failed to compute CPU reference logits for shared-head Muse Glimmer draft\n", label);
+                        if (mg_cpu_sh_ref) llama_model_free(mg_cpu_sh_ref);
+                        return false;
+                    }
+                    llama_model_free(mg_cpu_sh_ref);
+
+                    const llama_model_tensor_buft_override cpu_out_overrides[] = {
+                        { "^output\\.weight$", ggml_backend_cpu_buffer_type() },
+                        { nullptr, nullptr },
+                    };
+                    llama_model_params mp_homed_cpu_out = llama_model_default_params();
+                    mp_homed_cpu_out.n_gpu_layers          = ngl;
+                    mp_homed_cpu_out.ssd_homes             = true;
+                    mp_homed_cpu_out.tensor_buft_overrides = cpu_out_overrides;
+
+                    llama_model * mg_homed_cpu_out = llama_model_load_from_file(mg_base_path.string().c_str(), mp_homed_cpu_out);
+                    llama_model * mg_homed_gpu_scl = llama_model_load_from_file(mg_scaled_path.string().c_str(), mp_homed_cpu_out);
+                    if (!mg_homed_cpu_out || !mg_homed_cpu_out->tok_embd || !mg_homed_cpu_out->tok_embd->buffer ||
+                        !mg_homed_cpu_out->output || !mg_homed_cpu_out->output->buffer ||
+                        !ggml_backend_dev_supports_buft(cpu_dev, ggml_backend_buffer_get_type(mg_homed_cpu_out->output->buffer)) ||
+                        !mg_homed_gpu_scl || !mg_homed_gpu_scl->output_s || !mg_homed_gpu_scl->output_s->buffer ||
+                        ggml_backend_dev_supports_buft(cpu_dev, ggml_backend_buffer_get_type(mg_homed_gpu_scl->output_s->buffer))) {
+                        std::fprintf(stderr, "[%s] failed to set up homed CPU-output Muse Glimmer fixtures\n", label);
+                        if (mg_homed_cpu_out) llama_model_free(mg_homed_cpu_out);
+                        if (mg_homed_gpu_scl) llama_model_free(mg_homed_gpu_scl);
+                        return false;
+                    }
+                    const bool tok_non_cpu_4b =
+                            !ggml_backend_dev_supports_buft(cpu_dev, ggml_backend_buffer_get_type(mg_homed_cpu_out->tok_embd->buffer));
+                    if (gpu_free >= (size_t(5) << 30) && !tok_non_cpu_4b) {
+                        std::fprintf(stderr, "[%s] expected homed CPU-output Muse Glimmer tok_embd on non-CPU GPU buffer\n", label);
+                        llama_model_free(mg_homed_cpu_out);
+                        llama_model_free(mg_homed_gpu_scl);
+                        return false;
+                    }
+
+                    llama_context * tgt_cpu_out_ctx = llama_init_from_model(mg_homed_cpu_out, tc4);
+                    llama_context * tgt_gpu_scl_ctx = llama_init_from_model(mg_homed_gpu_scl, tc4);
+                    llama_model * dft_sh_cpu4b = llama_model_load_from_file(sh_base_path.string().c_str(), mp_cpu_dft);
+                    if (!tgt_cpu_out_ctx || !tgt_gpu_scl_ctx || !dft_sh_cpu4b) {
+                        std::fprintf(stderr, "[%s] failed to init homed CPU-output target / shared CPU draft\n", label);
+                        if (dft_sh_cpu4b)    llama_model_free(dft_sh_cpu4b);
+                        if (tgt_cpu_out_ctx) llama_free(tgt_cpu_out_ctx);
+                        if (tgt_gpu_scl_ctx) llama_free(tgt_gpu_scl_ctx);
+                        llama_model_free(mg_homed_cpu_out);
+                        llama_model_free(mg_homed_gpu_scl);
+                        return false;
+                    }
+
+                    llama_context_params dc4b_ok = tc4;
+                    dc4b_ok.ctx_other = tgt_cpu_out_ctx;
+                    llama_context * sh_ctx_ok = llama_init_from_model(dft_sh_cpu4b, dc4b_ok);
+
+                    llama_context_params dc4b_rej = tc4;
+                    dc4b_rej.ctx_other = tgt_gpu_scl_ctx;
+                    llama_context * sh_ctx_rej = llama_init_from_model(dft_sh_cpu4b, dc4b_rej);
+
+                    bool f3b_ok = (sh_ctx_ok != nullptr) && (sh_ctx_rej == nullptr);
+                    if (f3b_ok) {
+                        const int32_t n_ctx_tok = 2;
+                        const int32_t n_embd_inp = (int32_t) llama_model_target_layer_ids_n(dft_sh_cpu4b) * llama_model_n_embd(dft_sh_cpu4b);
+                        std::vector<float> feats((size_t) n_ctx_tok * (size_t) n_embd_inp);
+                        for (size_t i = 0; i < feats.size(); ++i) {
+                            feats[i] = 0.25f * std::sin(0.17f * (float) (i + 1));
+                        }
+                        const int32_t n_pos_e = 4;
+                        std::vector<llama_pos> pos_embd((size_t) n_ctx_tok * (size_t) n_pos_e, 0);
+                        for (int32_t j = 0; j < n_pos_e; ++j) {
+                            pos_embd[j * n_ctx_tok + 0] = 0;
+                            pos_embd[j * n_ctx_tok + 1] = 1;
+                        }
+                        std::vector<int32_t>        n_seq_e  = { 1, 1 };
+                        llama_seq_id                seq0     = 0;
+                        std::vector<llama_seq_id *> seq_e    = { &seq0, &seq0 };
+                        std::vector<int8_t>         logits_e = { 0, 0 };
+
+                        llama_batch embd_batch = {};
+                        embd_batch.n_tokens = n_ctx_tok;
+                        embd_batch.embd     = feats.data();
+                        embd_batch.pos      = pos_embd.data();
+                        embd_batch.n_seq_id = n_seq_e.data();
+                        embd_batch.seq_id   = seq_e.data();
+                        embd_batch.logits   = logits_e.data();
+
+                        f3b_ok = (llama_decode(sh_ctx_ok, embd_batch) == 0);
+                        llama_batch tok_batch = llama_batch_init(4, 0, 1);
+                        common_batch_add(tok_batch, 3, 2, { 0 }, false);
+                        common_batch_add(tok_batch, 7, 3, { 0 }, true);
+                        if (f3b_ok) {
+                            f3b_ok = (llama_decode(sh_ctx_ok, tok_batch) == 0);
+                        }
+                        if (f3b_ok) {
+                            const float * got = llama_get_logits_ith(sh_ctx_ok, tok_batch.n_tokens - 1);
+                            std::vector<float> logits_got(got, got + kVocab);
+                            const float diff_4b = max_abs_diff(logits_sh_mg_ref, logits_got);
+                            if (!(diff_4b < 1e-4f)) {
+                                std::fprintf(stderr, "[%s] homed CPU-output Muse Glimmer + shared CPU draft logit mismatch: diff=%.6g\n",
+                                        label, diff_4b);
+                                f3b_ok = false;
+                            }
+                        }
+                        llama_batch_free(tok_batch);
+                    }
+
+                    if (sh_ctx_ok)  llama_free(sh_ctx_ok);
+                    if (sh_ctx_rej) llama_free(sh_ctx_rej);
+                    llama_model_free(dft_sh_cpu4b);
+                    llama_free(tgt_cpu_out_ctx);
+                    llama_free(tgt_gpu_scl_ctx);
+                    llama_model_free(mg_homed_cpu_out);
+                    llama_model_free(mg_homed_gpu_scl);
+                    if (!f3b_ok) {
+                        std::fprintf(stderr, "[%s] homed CPU-output Muse Glimmer + shared CPU draft check failed (accepted=%d scale_rejected=%d)\n",
+                                label, sh_ctx_ok != nullptr, sh_ctx_rej == nullptr);
+                        return false;
+                    }
                 }
             }
         }
