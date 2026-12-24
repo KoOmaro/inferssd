@@ -1378,6 +1378,147 @@ class VerifyLocalTests(unittest.TestCase):
                 self.assertEqual(report["memory_budget_bytes"], budget or None)
                 self.assertEqual(report["e2e"]["error"], "mock launch")
 
+    def test_markdown_summary_sanitizes_error_rows(self):
+        # Split synthetic personal-path fixtures so public-scan does not match this test file.
+        home_dir = "/" + "home" + "/alice"
+        users_dir = "/" + "Users" + "/bob"
+        win_dir = "C:" + "\\Users" + "\\alice"
+        raw_base_err = f"base side failed: launch failed at {home_dir}/base/bin/inferssd-server | exit 1\nstderr: /tmp/b.log"
+        raw_cand_err = (
+            f"candidate side failed: launch failed at {home_dir}/build/bin/inferssd-server | exit 1\n"
+            "stderr: /tmp/run-42/server.log: bad flag"
+        )
+        raw_other_err = r"unexpected error at \\fileserver\Research and Dev\Build (Debug)\m.gguf | detail" + "\nline2"
+        raw_session_err = f"failed to open {win_dir}\\My Models\\m.gguf | permission denied\nsecond line"
+        comparisons = {
+            "numeric": {"error": raw_base_err},
+            "default": {"error": raw_cand_err},
+            "prompt_diff": {"error": "rendered prompt token IDs differ between base and candidate"},
+            "other": {"error": raw_other_err},
+        }
+        e2e_session = {"error": raw_session_err, "wall_s": 1.2}
+        md = verify_local.format_markdown_summary(comparisons=comparisons, e2e=e2e_session)
+
+        # Raw errors stay intact in the in-memory report structures written to verification.json.
+        self.assertEqual(comparisons["numeric"]["error"], raw_base_err)
+        self.assertEqual(comparisons["default"]["error"], raw_cand_err)
+        self.assertEqual(comparisons["other"]["error"], raw_other_err)
+        self.assertEqual(e2e_session["error"], raw_session_err)
+
+        for forbidden in (
+            home_dir, "/tmp/b.log", "/tmp/run-42", "fileserver", "Research and Dev",
+            win_dir, "My Models", "m.gguf", "stderr:", "second line", "line2",
+        ):
+            self.assertNotIn(forbidden, md)
+
+        data_rows = [line for line in md.splitlines() if line.startswith("| `")]
+        self.assertEqual(
+            data_rows,
+            [
+                "| `numeric` | error | - | - | - | - | - | base side error (see verification.json) |",
+                "| `default` | error | - | - | - | - | - | candidate side error (see verification.json) |",
+                "| `prompt_diff` | error | - | - | - | - | - | prompt token IDs differ (see verification.json) |",
+                "| `other` | error | - | - | - | - | - | error (see verification.json) |",
+                "| `session` | FAIL | 1.2 | failed (see verification.json) |",
+            ],
+        )
+
+        # Session errors with wall_s=None still render '-' cleanly.
+        e2e_none_wall = {"error": "inferssd: the engine cannot read the model /Models with Spaces/m.gguf: bad header", "wall_s": None}
+        md_none_wall = verify_local.format_markdown_summary(e2e=e2e_none_wall)
+        self.assertEqual(
+            [line for line in md_none_wall.splitlines() if line.startswith("| `session`")],
+            ["| `session` | FAIL | - | failed (see verification.json) |"],
+        )
+        self.assertNotIn("Models with Spaces", md_none_wall)
+
+        # End-to-end check through run_e2e missing-descriptor errors: full path stays in result
+        # dict (for verification.json), while rendered Markdown session row emits only the short summary.
+        with tempfile.TemporaryDirectory() as td:
+            for missing_desc in (
+                Path(td) / "Research and Dev" / "fixture" / "resources.json",
+                Path(td) / "Build (Debug)" / "fixture" / "resources.json",
+                Path(td) / "Project.dev for the Team" / "fixture" / "resources.json",
+                Path(td) / "resources for the build.json",
+            ):
+                with self.subTest(missing_desc=str(missing_desc)):
+                    res = verify_local.run_e2e(
+                        build_dir=Path(td),
+                        framework_src=verify_local.ROOT / "framework" / "src",
+                        model_path=Path(td) / "m.gguf",
+                        machine_path=Path(td) / "machine.json",
+                        trace_paths={},
+                        e2e_context=None,
+                        e2e_output_tokens=64,
+                        port=0,
+                        out_dir=Path(td) / "out",
+                        extra_sets=(),
+                        timeout=60,
+                        drop_cache=False,
+                        explicit_resources=missing_desc,
+                    )
+                    self.assertEqual(res["error"], f"resources descriptor not found: {missing_desc.resolve()}")
+                    rendered = verify_local.format_markdown_summary(e2e=res)
+                    self.assertNotIn(str(missing_desc.parent), rendered)
+                    self.assertNotIn(missing_desc.name, rendered)
+                    rows = [line for line in rendered.splitlines() if line.startswith("| `session`")]
+                    self.assertEqual(rows, ["| `session` | FAIL | - | failed (see verification.json) |"])
+
+        # Scenario failures never interpolate arbitrary paths, pipes, or multi-line diagnostics
+        # into the Markdown table, even when a scenario also carries a stale pass detail or an
+        # empty exception message. Non-error detail cells still escape pipes and newlines.
+        scenario_errors = (
+            f"POST /v1/messages failed | detail at {users_dir}/trace.json\ntraceback",
+            "failed to open /mnt/Project.dev for the Team/My Model.gguf | permission denied",
+            "failed to open /Disk image/png samples/test.png | permission denied",
+            "failed to open: /models failed-runs/fixture/m.gguf | permission denied",
+            "loading /tmp/models failed validation of weights.bin",
+            "failed to open /tmp/a.json with header/data mismatch in weights.bin",
+            "failed to open file:///D:/resources.json | permission denied",
+            "",
+        )
+        for scen_err in scenario_errors:
+            with self.subTest(scen_err=scen_err):
+                e2e_scen = {
+                    "wall_s": 1.0,
+                    "scenarios": {
+                        "route_probe": {"status": "fail", "elapsed_s": 0.1, "error": scen_err},
+                    },
+                }
+                rendered = verify_local.format_markdown_summary(e2e=e2e_scen)
+                self.assertEqual(e2e_scen["scenarios"]["route_probe"]["error"], scen_err)
+                rows = [line for line in rendered.splitlines() if line.startswith("| `route_probe`")]
+                self.assertEqual(rows, ["| `route_probe` | FAIL | 0.1 | failed (see verification.json) |"])
+
+        md_mixed = verify_local.format_markdown_summary(
+            e2e={
+                "wall_s": 12.5,
+                "scenarios": {
+                    "long_prompt": {
+                        "status": "fail",
+                        "elapsed_s": 12.3,
+                        "detail": "stale pass detail",
+                        "error": "multi-token prefill silently fell back to ubatch<=1: {'selected_ubatch': 1}",
+                    },
+                    "chat_completions": {
+                        "status": "pass",
+                        "elapsed_s": 0.2,
+                        "detail": "ok | part 1\npart 2",
+                    },
+                },
+            }
+        )
+        mixed_rows = [line for line in md_mixed.splitlines() if line.startswith("| `")]
+        self.assertEqual(
+            mixed_rows,
+            [
+                "| `long_prompt` | FAIL | 12.3 | failed (see verification.json) |",
+                r"| `chat_completions` | PASS | 0.2 | ok \| part 1 part 2 |",
+            ],
+        )
+        for row in mixed_rows:
+            self.assertEqual(row.replace(r"\|", "").count("|"), 5)
+
     def test_invalid_memory_budget_stops_before_profiling(self):
         for value in ("0", "-1", "1e-10", "nan", "inf", "1e300"):
             with self.subTest(value=value), tempfile.TemporaryDirectory() as tmp, \
