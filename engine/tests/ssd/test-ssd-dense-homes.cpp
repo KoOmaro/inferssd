@@ -4,6 +4,8 @@
 // unified-memory behavior (no duplicate pinned copies, held_unified_bytes, unified_only
 // give_back via arbiter homes_reclaimer), generation tracking, and destructor restoration.
 #include "ssd/dense-homes.h"
+#include "llama-direct-transfer.h"
+#include "llama-mmap.h"
 #include "ggml-ssd/host/arbiter.h"
 #include "ggml.h"
 #include "ggml-backend.h"
@@ -14,6 +16,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -40,10 +44,16 @@ struct mock_gpu_state {
     const char * name = "MOCK_GPU";
     bool unified = false;
     bool has_host_buft = true;
+    bool support_async = false;
+    bool host_accessible_dev = false;
     int fail_after_allocs = -1;
     int alloc_count = 0;
     std::atomic<int> live_dev_buffers{0};
     std::atomic<int> live_pin_buffers{0};
+    std::atomic<int> live_events{0};
+    std::atomic<int> async_set_calls{0};
+    std::atomic<int> event_sync_calls{0};
+    std::atomic<int> backend_free_calls{0};
     std::function<void()> on_free_dev_buffer;
     ggml_backend_reg reg{};
     ggml_backend_device dev{};
@@ -54,6 +64,10 @@ struct mock_gpu_state {
 static bool mock_shares_host_memory(ggml_backend_dev_t dev) {
     auto * st = static_cast<mock_gpu_state *>(dev->context);
     return st && st->unified;
+}
+static bool mock_buft_is_host_accessible(ggml_backend_buffer_type_t buft) {
+    auto * st = static_cast<mock_gpu_state *>(buft->context);
+    return st && st->host_accessible_dev && buft == &st->dev_buft;
 }
 
 static const char * mock_reg_get_name(ggml_backend_reg_t reg) {
@@ -69,6 +83,9 @@ static void * mock_reg_get_proc_address(ggml_backend_reg_t, const char * name) {
     if (std::strcmp(name, "ggml_backend_ssd_dev_shares_host_memory") == 0) {
         return reinterpret_cast<void *>(&mock_shares_host_memory);
     }
+    if (std::strcmp(name, "ggml_backend_buft_is_host_accessible") == 0) {
+        return reinterpret_cast<void *>(&mock_buft_is_host_accessible);
+    }
     return nullptr;
 }
 
@@ -83,6 +100,75 @@ static void mock_dev_get_memory(ggml_backend_dev_t, size_t * free, size_t * tota
 static enum ggml_backend_dev_type mock_dev_get_type(ggml_backend_dev_t dev) {
     auto * st = static_cast<mock_gpu_state *>(dev->context);
     return st->unified ? GGML_BACKEND_DEVICE_TYPE_IGPU : GGML_BACKEND_DEVICE_TYPE_GPU;
+}
+static void mock_dev_get_props(ggml_backend_dev_t dev, ggml_backend_dev_props * props) {
+    auto * st = static_cast<mock_gpu_state *>(dev->context);
+    *props = {};
+    props->name = mock_dev_get_name(dev);
+    props->description = mock_dev_get_desc(dev);
+    props->type = mock_dev_get_type(dev);
+    mock_dev_get_memory(dev, &props->memory_free, &props->memory_total);
+    props->caps.async       = st->support_async;
+    props->caps.host_buffer = st->has_host_buft;
+    props->caps.events      = st->support_async;
+}
+struct mock_event_ctx {
+    mock_gpu_state * st = nullptr;
+    bool recorded = false;
+};
+
+static ggml_backend_event_t mock_dev_event_new(ggml_backend_dev_t dev) {
+    auto * st = static_cast<mock_gpu_state *>(dev->context);
+    if (!st->support_async) {
+        return nullptr;
+    }
+    auto * ev = new ggml_backend_event{ dev, new mock_event_ctx{ st, false } };
+    st->live_events.fetch_add(1, std::memory_order_relaxed);
+    return ev;
+}
+static void mock_dev_event_free(ggml_backend_dev_t dev, ggml_backend_event_t ev) {
+    auto * st = static_cast<mock_gpu_state *>(dev->context);
+    if (ev) {
+        delete static_cast<mock_event_ctx *>(ev->context);
+        st->live_events.fetch_sub(1, std::memory_order_relaxed);
+        delete ev;
+    }
+}
+static void mock_dev_event_sync(ggml_backend_dev_t dev, ggml_backend_event_t ev) {
+    auto * st = static_cast<mock_gpu_state *>(dev->context);
+    auto * ectx = static_cast<mock_event_ctx *>(ev->context);
+    require(ectx && ectx->recorded, "mock_dev_event_sync: synchronized an unrecorded event");
+    ectx->recorded = false;
+    st->event_sync_calls.fetch_add(1, std::memory_order_relaxed);
+}
+static const char * mock_backend_get_name(ggml_backend_t b) {
+    return static_cast<mock_gpu_state *>(b->context)->name;
+}
+static void mock_backend_free(ggml_backend_t b) {
+    auto * st = static_cast<mock_gpu_state *>(b->context);
+    st->backend_free_calls.fetch_add(1, std::memory_order_relaxed);
+    delete b;
+}
+static void mock_backend_set_tensor_async(ggml_backend_t b, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    auto * st = static_cast<mock_gpu_state *>(b->context);
+    st->async_set_calls.fetch_add(1, std::memory_order_relaxed);
+    std::memcpy(static_cast<uint8_t *>(tensor->data) + offset, data, size);
+}
+static void mock_backend_event_record(ggml_backend_t, ggml_backend_event_t ev) {
+    auto * ectx = static_cast<mock_event_ctx *>(ev->context);
+    require(ectx != nullptr, "mock_backend_event_record: null event context");
+    ectx->recorded = true;
+}
+static ggml_backend_t mock_dev_init_backend(ggml_backend_dev_t dev, const char *) {
+    auto * st = static_cast<mock_gpu_state *>(dev->context);
+    auto * b = new ggml_backend{};
+    b->device = dev;
+    b->context = st;
+    b->iface.get_name         = mock_backend_get_name;
+    b->iface.free             = mock_backend_free;
+    b->iface.set_tensor_async = mock_backend_set_tensor_async;
+    b->iface.event_record     = mock_backend_event_record;
+    return b;
 }
 static ggml_backend_buffer_type_t mock_dev_get_buft(ggml_backend_dev_t dev) {
     return &static_cast<mock_gpu_state *>(dev->context)->dev_buft;
@@ -191,8 +277,13 @@ void init_mock_gpu(mock_gpu_state & st, const char * name, bool unified, bool ha
     st.dev.iface.get_description = mock_dev_get_desc;
     st.dev.iface.get_memory = mock_dev_get_memory;
     st.dev.iface.get_type = mock_dev_get_type;
+    st.dev.iface.get_props = mock_dev_get_props;
+    st.dev.iface.init_backend = mock_dev_init_backend;
     st.dev.iface.get_buffer_type = mock_dev_get_buft;
     st.dev.iface.get_host_buffer_type = mock_dev_get_host_buft;
+    st.dev.iface.event_new = mock_dev_event_new;
+    st.dev.iface.event_free = mock_dev_event_free;
+    st.dev.iface.event_synchronize = mock_dev_event_sync;
     st.dev.reg = &st.reg;
     st.dev.context = &st;
 
@@ -1173,6 +1264,484 @@ static void test_dense_homes_consumer_coordination() {
     }
 }
 
+void test_direct_io_hold_async_uma_and_rollback() {
+    namespace fs = std::filesystem;
+    const auto unique_tag = std::to_string(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    const fs::path tmp_dir = fs::temp_directory_path() / ("inferssd-test-dense-homes-direct-" + unique_tag);
+    fs::create_directories(tmp_dir);
+    struct tmp_dir_cleanup {
+        fs::path dir;
+        ~tmp_dir_cleanup() {
+            std::error_code ec;
+            fs::remove_all(dir, ec);
+        }
+    } cleanup{ tmp_dir };
+    const fs::path backing_path = tmp_dir / "weights.bin";
+
+    // Build a deterministic 4-layer x 2-matrix backing file (each matrix 64 KiB + unaligned
+    // header padding to exercise alignment rounding, coalescing, and bit-reversed re-sorting).
+    constexpr int kLayers = 4;
+    constexpr int kMatsPerLayer = 2;
+    constexpr int64_t kNe0 = 128;
+    constexpr int64_t kNe1 = 128; // 64 KiB F32 per matrix
+    constexpr size_t kMatBytes = size_t(kNe0 * kNe1) * sizeof(float);
+    constexpr size_t kHeaderPad = 137; // intentionally non-page-aligned offset
+    constexpr size_t kGapBytes  = 512; // small gap (< 64 KiB) to test batch coalescing
+    const size_t n_mats = size_t(kLayers * kMatsPerLayer);
+    const size_t total_file_bytes = kHeaderPad + n_mats * (kMatBytes + kGapBytes) + 73;
+
+    std::vector<uint8_t> file_bytes(total_file_bytes, 0xA5);
+    std::vector<size_t> mat_offs(n_mats);
+    std::vector<std::vector<uint8_t>> expected(n_mats, std::vector<uint8_t>(kMatBytes));
+    for (size_t i = 0; i < n_mats; ++i) {
+        mat_offs[i] = kHeaderPad + i * (kMatBytes + kGapBytes);
+        for (size_t b = 0; b < kMatBytes; ++b) {
+            const uint8_t v = static_cast<uint8_t>((i * 53 + b * 29 + 11) & 0xff);
+            file_bytes[mat_offs[i] + b] = v;
+            expected[i][b] = v;
+        }
+    }
+    {
+        std::ofstream ofs(backing_path, std::ios::binary | std::ios::trunc);
+        ofs.write(reinterpret_cast<const char *>(file_bytes.data()), std::streamsize(file_bytes.size()));
+        require(ofs.good(), "direct_hold: failed to write backing file");
+    }
+
+    // Scope backing_file + backing_map so all OS file handles/mappings close BEFORE tmp_dir_cleanup
+    // removes the directory (required on Windows).
+    {
+        llama_file backing_file(backing_path.string().c_str(), "rb", /*use_direct_io=*/false);
+        llama_mmap backing_map(&backing_file, /*prefetch=*/0);
+        const bool direct_supported = [&]() {
+            llama_file probe(backing_path.string().c_str(), "rb", /*use_direct_io=*/true);
+            return probe.has_direct_io() && probe.supports_concurrent_read();
+        }();
+
+        auto make_mapped_tensors = [&](ggml_context *& ctx_out, ggml_backend_buffer_t & host_buf_out, std::vector<ggml_tensor *> & tensors_out) {
+            ggml_init_params p{ ggml_tensor_overhead() * (n_mats + 4), nullptr, true };
+            ctx_out = ggml_init(p);
+            require(ctx_out != nullptr, "direct_hold: ggml_init failed");
+            host_buf_out = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), 64);
+            require(host_buf_out != nullptr, "direct_hold: dummy host buf failed");
+            tensors_out.clear();
+            for (size_t i = 0; i < n_mats; ++i) {
+                ggml_tensor * t = ggml_new_tensor_2d(ctx_out, GGML_TYPE_F32, kNe0, kNe1);
+                t->buffer = host_buf_out;
+                t->data = static_cast<uint8_t *>(backing_map.addr()) + mat_offs[i];
+                tensors_out.push_back(t);
+            }
+        };
+        auto verify_all = [&](const std::vector<ggml_tensor *> & tensors, const char * label) {
+            for (size_t i = 0; i < n_mats; ++i) {
+                std::vector<uint8_t> got(kMatBytes);
+                ggml_backend_tensor_get(tensors[i], got.data(), 0, got.size());
+                require(got == expected[i], std::string(label) + ": payload mismatch at tensor " + std::to_string(i));
+            }
+        };
+
+        // Case 1: Discrete GPU with async + pinned host staging + caller-owned upload backend.
+        {
+            mock_gpu_state gpu;
+            init_mock_gpu(gpu, "MOCK_ASYNC_DIRECT", /*unified=*/false, /*has_host_buft=*/true);
+            gpu.support_async = true;
+            ggml_backend_t caller_backend = mock_dev_init_backend(&gpu.dev, nullptr);
+
+            ggml_context * ctx = nullptr;
+            ggml_backend_buffer_t host_buf = nullptr;
+            std::vector<ggml_tensor *> tensors;
+            make_mapped_tensors(ctx, host_buf, tensors);
+
+            {
+                llama_dense_homes homes;
+                for (int il = 0; il < kLayers; ++il) {
+                    homes.add(il, &gpu.dev, tensors[il * 2]);
+                    homes.add(il, &gpu.dev, tensors[il * 2 + 1]);
+                }
+                homes.add_file(backing_path.string(), backing_map.addr(), backing_map.size());
+                homes.finish();
+
+                const size_t one_layer = homes.next_bytes();
+                // Hold 2 layers (layers 0 and 2 in bit-reversed order) via direct async upload.
+                require(homes.hold(one_layer * 2, caller_backend) == one_layer * 2,
+                        "direct_hold[async]: expected 2 layers held");
+                require(gpu.live_dev_buffers.load() == 2, "direct_hold[async]: expected 2 live device buffers");
+                require(gpu.live_pin_buffers.load() == 0, "direct_hold[async]: temporary staging buffers leaked");
+                require(gpu.live_events.load() == 0, "direct_hold[async]: events leaked");
+                require(gpu.backend_free_calls.load() == 0, "direct_hold[async]: caller backend must not be freed");
+                if (direct_supported) {
+                    require(gpu.async_set_calls.load() >= 4 && gpu.event_sync_calls.load() >= 1,
+                            "direct_hold[async]: expected async H2D uploads and event syncs");
+                }
+                verify_all(tensors, "direct_hold[async-first2]");
+
+                // Pin remaining 2 streamed layers via direct read into pinned host RAM, then hold
+                // them using the already-pinned async H2D path (zero disk re-reads, old pinned freed after sync).
+                require(homes.pin_next() && homes.pin_next(), "direct_hold[async]: pin_next for remaining 2 layers");
+                require(gpu.live_pin_buffers.load() == 2, "direct_hold[async]: expected 2 pinned layers");
+                verify_all(tensors, "direct_hold[pinned]");
+
+                const int async_before = gpu.async_set_calls.load();
+                const int sync_before  = gpu.event_sync_calls.load();
+                require(homes.hold(SIZE_MAX, caller_backend) == one_layer * 2,
+                        "direct_hold[async-from-pinned]: expected remaining 2 layers held");
+                require(gpu.live_pin_buffers.load() == 0, "direct_hold[async-from-pinned]: old pinned buffers leaked");
+                require(gpu.live_events.load() == 0, "direct_hold[async-from-pinned]: events leaked");
+                require(gpu.async_set_calls.load() >= async_before + 4 && gpu.event_sync_calls.load() > sync_before,
+                        "direct_hold[async-from-pinned]: expected async H2D + sync for pinned layers");
+                verify_all(tensors, "direct_hold[all4]");
+            }
+
+            ggml_backend_free(caller_backend);
+            require(gpu.live_dev_buffers.load() == 0 && gpu.live_pin_buffers.load() == 0 && gpu.live_events.load() == 0,
+                    "direct_hold[async]: destructor leaked resources");
+            ggml_backend_buffer_free(host_buf);
+            ggml_free(ctx);
+        }
+
+        // Case 2: Host-accessible UMA device buffer receives parallel direct reads straight into device memory.
+        {
+            mock_gpu_state gpu;
+            init_mock_gpu(gpu, "MOCK_UMA_DIRECT", /*unified=*/true, /*has_host_buft=*/false);
+            gpu.host_accessible_dev = true;
+
+            ggml_context * ctx = nullptr;
+            ggml_backend_buffer_t host_buf = nullptr;
+            std::vector<ggml_tensor *> tensors;
+            make_mapped_tensors(ctx, host_buf, tensors);
+
+            {
+                llama_dense_homes homes;
+                for (int il = 0; il < kLayers; ++il) {
+                    homes.add(il, &gpu.dev, tensors[il * 2]);
+                    homes.add(il, &gpu.dev, tensors[il * 2 + 1]);
+                }
+                homes.add_file(backing_path.string(), backing_map.addr(), backing_map.size());
+                homes.finish();
+
+                const size_t all_bytes = homes.plan_hold(SIZE_MAX);
+                require(homes.hold(SIZE_MAX) == all_bytes, "direct_hold[uma]: expected all layers held");
+                require(gpu.live_pin_buffers.load() == 0, "direct_hold[uma]: must not allocate pinned staging");
+                require(gpu.async_set_calls.load() == 0, "direct_hold[uma]: direct-to-host skips async staging");
+                verify_all(tensors, "direct_hold[uma]");
+            }
+
+            require(gpu.live_dev_buffers.load() == 0, "direct_hold[uma]: destructor leaked device buffers");
+            ggml_backend_buffer_free(host_buf);
+            ggml_free(ctx);
+        }
+
+        // Case 3: Truncated backing file triggers direct I/O error -> clean rollback with zero leaks and
+        // untouched bindings / generation (only when the filesystem supports direct I/O).
+        if (direct_supported) {
+            const fs::path short_path = tmp_dir / "truncated.bin";
+            {
+                std::ofstream ofs(short_path, std::ios::binary | std::ios::trunc);
+                ofs.write(reinterpret_cast<const char *>(file_bytes.data()), 4096); // shorter than tensor offsets
+                require(ofs.good(), "direct_hold[rollback]: failed to write short file");
+            }
+            mock_gpu_state gpu;
+            init_mock_gpu(gpu, "MOCK_ROLLBACK", /*unified=*/false, /*has_host_buft=*/true);
+            gpu.support_async = true;
+
+            ggml_context * ctx = nullptr;
+            ggml_backend_buffer_t host_buf = nullptr;
+            std::vector<ggml_tensor *> tensors;
+            make_mapped_tensors(ctx, host_buf, tensors);
+
+            {
+                llama_dense_homes homes;
+                for (int il = 0; il < kLayers; ++il) {
+                    homes.add(il, &gpu.dev, tensors[il * 2]);
+                    homes.add(il, &gpu.dev, tensors[il * 2 + 1]);
+                }
+                // Register the truncated file path against the larger mapping span so direct I/O
+                // detects EOF out-of-bounds and rolls back cleanly.
+                homes.add_file(short_path.string(), backing_map.addr(), backing_map.size());
+                homes.finish();
+
+                require(homes.hold(SIZE_MAX) == 0, "direct_hold[rollback]: truncated file must return 0 held");
+                require(homes.held_bytes() == 0 && homes.generation() == 0,
+                        "direct_hold[rollback]: state and generation must stay unchanged on I/O error");
+                require(gpu.live_dev_buffers.load() == 0 && gpu.live_pin_buffers.load() == 0 && gpu.live_events.load() == 0,
+                        "direct_hold[rollback]: leaked buffers or events on rollback");
+                for (size_t i = 0; i < n_mats; ++i) {
+                    require(tensors[i]->buffer == host_buf &&
+                            tensors[i]->data == static_cast<uint8_t *>(backing_map.addr()) + mat_offs[i],
+                            "direct_hold[rollback]: tensor binding not restored at " + std::to_string(i));
+                }
+                require(!homes.pin_next() && homes.pinned_bytes() == 0 && gpu.live_pin_buffers.load() == 0,
+                        "direct_hold[rollback]: pin_next must also fail cleanly on truncated file");
+            }
+
+            ggml_backend_buffer_free(host_buf);
+            ggml_free(ctx);
+            fs::remove(short_path);
+        }
+
+        // Case 3b: Same-size file replacement must never mix replacement bytes into a live context
+        // during pin_next() or hold() re-promotion.
+        {
+            std::vector<uint8_t> repl_bytes(file_bytes.size());
+            for (size_t i = 0; i < file_bytes.size(); ++i) {
+                repl_bytes[i] = static_cast<uint8_t>(file_bytes[i] ^ 0x5A);
+            }
+            const fs::path repl_path = tmp_dir / "replacement_same_size.bin";
+            {
+                std::ofstream ofs(repl_path, std::ios::binary | std::ios::trunc);
+                ofs.write(reinterpret_cast<const char *>(repl_bytes.data()), std::streamsize(repl_bytes.size()));
+                require(ofs.good(), "direct_hold[identity]: failed to write same-size replacement file");
+            }
+
+            // 3b-1 (all OSes): Pre-registration identity mismatch (same-size distinct file passed
+            // alongside backing_file) must be rejected so pin_next() and hold() read original bytes.
+            {
+                mock_gpu_state gpu;
+                init_mock_gpu(gpu, "MOCK_ID_MISMATCH", /*unified=*/false, /*has_host_buft=*/true);
+                gpu.support_async = true;
+                ggml_backend_t caller_backend = mock_dev_init_backend(&gpu.dev, nullptr);
+
+                ggml_context * ctx = nullptr;
+                ggml_backend_buffer_t host_buf = nullptr;
+                std::vector<ggml_tensor *> tensors;
+                make_mapped_tensors(ctx, host_buf, tensors);
+                {
+                    llama_dense_homes homes;
+                    for (int il = 0; il < kLayers; ++il) {
+                        homes.add(il, &gpu.dev, tensors[il * 2]);
+                        homes.add(il, &gpu.dev, tensors[il * 2 + 1]);
+                    }
+                    homes.add_file(repl_path.string(), backing_map.addr(), backing_map.size(), &backing_file);
+                    homes.finish();
+
+                    for (int il = 0; il < kLayers; ++il) {
+                        require(homes.pin_next(), "direct_hold[id-mismatch]: pin_next failed");
+                    }
+                    verify_all(tensors, "direct_hold[id-mismatch-pin]");
+
+                    require(homes.unpin(SIZE_MAX) > 0, "direct_hold[id-mismatch]: unpin failed");
+                    const size_t all_bytes = homes.plan_hold(SIZE_MAX);
+                    require(homes.hold(SIZE_MAX, caller_backend) == all_bytes,
+                            "direct_hold[id-mismatch]: hold failed");
+                    require(gpu.async_set_calls.load() == 0,
+                            "direct_hold[id-mismatch]: mismatched file must not use direct async upload");
+                    verify_all(tensors, "direct_hold[id-mismatch-hold]");
+                }
+                ggml_backend_free(caller_backend);
+                ggml_backend_buffer_free(host_buf);
+                ggml_free(ctx);
+            }
+
+#if !defined(_WIN32)
+            // 3b-2 (POSIX): Atomic rename replacement after initialization + eviction -> pin_next()
+            // and re-promotion hold() must continue reading original mapped file bytes, never
+            // replacement bytes.
+            {
+                const fs::path live_path = tmp_dir / "live_atomic.bin";
+                const fs::path live_new  = tmp_dir / "live_atomic.new";
+                {
+                    std::ofstream ofs(live_path, std::ios::binary | std::ios::trunc);
+                    ofs.write(reinterpret_cast<const char *>(file_bytes.data()), std::streamsize(file_bytes.size()));
+                    require(ofs.good(), "direct_hold[atomic-rename]: failed to write live_path");
+                }
+                {
+                    std::ofstream ofs(live_new, std::ios::binary | std::ios::trunc);
+                    ofs.write(reinterpret_cast<const char *>(repl_bytes.data()), std::streamsize(repl_bytes.size()));
+                    require(ofs.good(), "direct_hold[atomic-rename]: failed to write live_new");
+                }
+
+                llama_file live_file(live_path.string().c_str(), "rb", /*use_direct_io=*/false);
+                llama_mmap live_map(&live_file, /*prefetch=*/0);
+
+                mock_gpu_state gpu;
+                init_mock_gpu(gpu, "MOCK_ATOMIC_RENAME", /*unified=*/false, /*has_host_buft=*/true);
+                gpu.support_async = true;
+                ggml_backend_t caller_backend = mock_dev_init_backend(&gpu.dev, nullptr);
+
+                ggml_init_params p{ ggml_tensor_overhead() * (n_mats + 4), nullptr, true };
+                ggml_context * ctx = ggml_init(p);
+                require(ctx != nullptr, "direct_hold[atomic-rename]: ggml_init failed");
+                ggml_backend_buffer_t host_buf = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), 64);
+                require(host_buf != nullptr, "direct_hold[atomic-rename]: host buf failed");
+                std::vector<ggml_tensor *> tensors;
+                for (size_t i = 0; i < n_mats; ++i) {
+                    ggml_tensor * t = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kNe0, kNe1);
+                    t->buffer = host_buf;
+                    t->data = static_cast<uint8_t *>(live_map.addr()) + mat_offs[i];
+                    tensors.push_back(t);
+                }
+
+                {
+                    llama_dense_homes homes;
+                    for (int il = 0; il < kLayers; ++il) {
+                        homes.add(il, &gpu.dev, tensors[il * 2]);
+                        homes.add(il, &gpu.dev, tensors[il * 2 + 1]);
+                    }
+                    homes.add_file(live_path.string(), live_map.addr(), live_map.size(), &live_file);
+                    homes.finish();
+
+                    const size_t one_layer = homes.next_bytes();
+                    require(homes.hold(one_layer * 2, caller_backend) == one_layer * 2,
+                            "direct_hold[atomic-rename]: initial hold failed");
+                    verify_all(tensors, "direct_hold[atomic-rename-init]");
+
+                    // Atomically replace pathname on disk with same-size different bytes, then
+                    // evict all held layers (as KV growth does) and test both pin_next and re-hold.
+                    fs::rename(live_new, live_path);
+                    require(homes.give_back(SIZE_MAX) == one_layer * 2,
+                            "direct_hold[atomic-rename]: give_back failed");
+
+                    for (int il = 0; il < kLayers; ++il) {
+                        require(homes.pin_next(), "direct_hold[atomic-rename]: pin_next after rename failed");
+                    }
+                    verify_all(tensors, "direct_hold[atomic-rename-pin]");
+
+                    require(homes.unpin(SIZE_MAX) > 0, "direct_hold[atomic-rename]: unpin after rename failed");
+                    const int async_before = gpu.async_set_calls.load();
+                    require(homes.hold(SIZE_MAX, caller_backend) == one_layer * kLayers,
+                            "direct_hold[atomic-rename]: re-hold after rename failed");
+                    if (direct_supported) {
+                        require(gpu.async_set_calls.load() > async_before,
+                                "direct_hold[atomic-rename]: retained handle should still stream direct from original inode");
+                    }
+                    verify_all(tensors, "direct_hold[atomic-rename-rehold]");
+                }
+
+                // Also verify a fresh add_file() after atomic rename detects the identity mismatch
+                // and refuses to read replacement bytes.
+                for (size_t i = 0; i < n_mats; ++i) {
+                    tensors[i]->buffer = host_buf;
+                    tensors[i]->data = static_cast<uint8_t *>(live_map.addr()) + mat_offs[i];
+                }
+                {
+                    llama_dense_homes homes_after;
+                    for (int il = 0; il < kLayers; ++il) {
+                        homes_after.add(il, &gpu.dev, tensors[il * 2]);
+                        homes_after.add(il, &gpu.dev, tensors[il * 2 + 1]);
+                    }
+                    homes_after.add_file(live_path.string(), live_map.addr(), live_map.size(), &live_file);
+                    homes_after.finish();
+                    const int async_before = gpu.async_set_calls.load();
+                    require(homes_after.pin_next(), "direct_hold[post-rename-add]: pin_next failed");
+                    verify_all(tensors, "direct_hold[post-rename-add-pin]");
+                    require(homes_after.unpin(SIZE_MAX) > 0, "direct_hold[post-rename-add]: unpin failed");
+                    const size_t all_bytes = homes_after.plan_hold(SIZE_MAX);
+                    require(homes_after.hold(SIZE_MAX, caller_backend) == all_bytes,
+                            "direct_hold[post-rename-add]: hold failed");
+                    require(gpu.async_set_calls.load() == async_before,
+                            "direct_hold[post-rename-add]: replaced path must fall back to original mapping");
+                    verify_all(tensors, "direct_hold[post-rename-add-hold]");
+                }
+
+                ggml_backend_free(caller_backend);
+                ggml_backend_buffer_free(host_buf);
+                ggml_free(ctx);
+            }
+#endif
+        }
+
+        // Case 4: Shared direct transfer progress reporting and cancellation (both host-read and
+        // device-upload paths) leave zero leaked resources or unrecorded event synchronizations.
+        if (direct_supported) {
+            std::vector<std::unique_ptr<llama_file>> direct_files;
+            direct_files.push_back(std::make_unique<llama_file>(backing_path.string().c_str(), "rb", /*use_direct_io=*/true));
+            const size_t align = direct_files[0]->read_alignment();
+
+            // 4a: Host read progress reaches exact total_bytes, and cancellation stops cleanly.
+            {
+                std::vector<uint8_t> dst_full(n_mats * kMatBytes, 0);
+                std::vector<llama_direct_host_span> spans;
+                for (size_t i = 0; i < n_mats; ++i) {
+                    spans.push_back({ 0, mat_offs[i], dst_full.data() + i * kMatBytes, kMatBytes });
+                }
+                size_t done = 0;
+                int ticks = 0;
+                float last_frac = 0.0f;
+                auto on_prog = [](float frac, void * ud) -> bool {
+                    auto * st = static_cast<std::pair<int *, float *> *>(ud);
+                    ++(*st->first);
+                    *st->second = frac;
+                    return true;
+                };
+                std::pair<int *, float *> ud{ &ticks, &last_frac };
+                const llama_direct_progress prog{ on_prog, &ud, &done, n_mats * kMatBytes };
+                require(llama_direct_read_to_host(direct_files, spans, align, "test_direct_prog_host", &prog),
+                        "direct_transfer[prog-host]: expected completion");
+                require(done == n_mats * kMatBytes && ticks >= 1 && last_frac >= 0.999f,
+                        "direct_transfer[prog-host]: expected full progress accounting");
+                for (size_t i = 0; i < n_mats; ++i) {
+                    require(std::memcmp(dst_full.data() + i * kMatBytes, expected[i].data(), kMatBytes) == 0,
+                            "direct_transfer[prog-host]: payload mismatch at " + std::to_string(i));
+                }
+
+                size_t cancel_done = 0;
+                auto on_cancel = [](float, void *) -> bool { return false; };
+                const llama_direct_progress cancel_prog{ on_cancel, nullptr, &cancel_done, n_mats * kMatBytes };
+                require(!llama_direct_read_to_host(direct_files, spans, align, "test_direct_cancel_host", &cancel_prog),
+                        "direct_transfer[cancel-host]: expected cancellation to return false");
+            }
+
+            // 4b: Device upload progress reaches exact total_bytes and cancellation drains cleanly.
+            {
+                mock_gpu_state gpu;
+                init_mock_gpu(gpu, "MOCK_DIRECT_PROG", /*unified=*/false, /*has_host_buft=*/true);
+                gpu.support_async = true;
+
+                ggml_context * ctx = nullptr;
+                ggml_backend_buffer_t host_buf = nullptr;
+                std::vector<ggml_tensor *> tensors;
+                make_mapped_tensors(ctx, host_buf, tensors);
+                ggml_backend_buffer_t dev_buf = ggml_backend_buft_alloc_buffer(&gpu.dev_buft, n_mats * kMatBytes);
+                require(dev_buf != nullptr, "direct_transfer[prog-dev]: failed to alloc mock dev buf");
+                uint8_t * dev_base = static_cast<uint8_t *>(ggml_backend_buffer_get_base(dev_buf));
+                std::vector<llama_direct_device_span> dev_spans;
+                for (size_t i = 0; i < n_mats; ++i) {
+                    tensors[i]->buffer = dev_buf;
+                    tensors[i]->data = dev_base + i * kMatBytes;
+                    dev_spans.push_back({ 0, mat_offs[i], tensors[i], 0, kMatBytes });
+                }
+
+                const size_t usable = llama_direct_upload_slot_usable_bytes(kMatBytes, align);
+                {
+                    llama_direct_upload_ring ring;
+                    require(ring.init(&gpu.dev, 4, 2, usable + align, nullptr, "test_direct_prog_dev"),
+                            "direct_transfer[prog-dev]: ring.init failed");
+                    size_t done = 0;
+                    int ticks = 0;
+                    auto on_prog = [](float, void * ud) -> bool {
+                        ++(*static_cast<int *>(ud));
+                        return true;
+                    };
+                    const llama_direct_progress prog{ on_prog, &ticks, &done, n_mats * kMatBytes };
+                    require(llama_direct_upload_to_device(ring, direct_files, dev_spans, align, usable,
+                                "test_direct_prog_dev", &prog),
+                            "direct_transfer[prog-dev]: expected completion");
+                    require(done == n_mats * kMatBytes && ticks >= 1,
+                            "direct_transfer[prog-dev]: expected full progress accounting");
+                    verify_all(tensors, "direct_transfer[prog-dev]");
+
+                    size_t cancel_done = 0;
+                    int cancel_ticks = 0;
+                    auto on_cancel = [](float, void * ud) -> bool {
+                        // Allow initial 0% tick so workers start, cancel on first batch completion.
+                        return (++(*static_cast<int *>(ud))) == 1;
+                    };
+                    const llama_direct_progress cancel_prog{ on_cancel, &cancel_ticks, &cancel_done, n_mats * kMatBytes };
+                    require(!llama_direct_upload_to_device(ring, direct_files, dev_spans, align, usable,
+                                "test_direct_cancel_dev", &cancel_prog),
+                            "direct_transfer[cancel-dev]: expected cancellation to return false");
+                }
+                require(gpu.live_pin_buffers.load() == 0 && gpu.live_events.load() == 0 &&
+                        gpu.backend_free_calls.load() == 1,
+                        "direct_transfer[prog-dev]: ring destructor leaked staging/events or owned backend");
+                ggml_backend_buffer_free(dev_buf);
+                ggml_backend_buffer_free(host_buf);
+                ggml_free(ctx);
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1180,6 +1749,7 @@ int main() {
         test_discrete_hold_pin_unpin_and_destructor();
         test_unified_gpu_no_pin_and_unified_evict();
         test_dense_homes_consumer_coordination();
+        test_direct_io_hold_async_uma_and_rollback();
 #if defined(__linux__)
         test_arbiter_reclaims_pinned_and_uma_dense_homes();
 #endif

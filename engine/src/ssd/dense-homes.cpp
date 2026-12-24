@@ -1,11 +1,134 @@
 #include "dense-homes.h"
+#include "llama-direct-transfer.h"
 #include "llama-impl.h"
+#include "llama-mmap.h"
 #include "ggml-ssd/gpu/provider.h"
 #include "ggml-ssd/gpu/shared-memory.h"
 
 #include <algorithm>
 #include <cstring>
+#include <exception>
+#include <memory>
 #include <stdexcept>
+
+namespace {
+
+enum class direct_io_status {
+    ok,
+    unsupported,
+    io_error,
+};
+
+bool find_mapped_file_span(
+        const std::vector<llama_dense_homes::file> & files,
+        const void * host_data,
+        size_t nbytes,
+        size_t & file_idx_out,
+        size_t & file_offs_out) {
+    if (!host_data || nbytes == 0) {
+        return false;
+    }
+    const uintptr_t p = reinterpret_cast<uintptr_t>(host_data);
+    for (size_t i = 0; i < files.size(); ++i) {
+        const auto & f = files[i];
+        if (!f.base || nbytes > f.bytes || f.path.empty()) {
+            continue;
+        }
+        const uintptr_t b = reinterpret_cast<uintptr_t>(f.base);
+        if (p >= b && (p - b) <= (f.bytes - nbytes)) {
+            file_idx_out  = i;
+            file_offs_out = size_t(p - b);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool check_direct_handles(
+        const std::vector<std::unique_ptr<llama_file>> & handles,
+        const std::vector<bool> & used,
+        size_t & max_alignment) {
+    max_alignment = 1;
+    bool any = false;
+    for (size_t i = 0; i < used.size(); ++i) {
+        if (!used[i]) {
+            continue;
+        }
+        if (i >= handles.size() || !handles[i]) {
+            return false;
+        }
+        const size_t align = handles[i]->read_alignment();
+        if (!handles[i]->has_direct_io() || !handles[i]->supports_concurrent_read() ||
+                align == 0 || (align & (align - 1)) != 0) {
+            return false;
+        }
+        max_alignment = std::max(max_alignment, align);
+        any = true;
+    }
+    return any;
+}
+
+direct_io_status read_direct_spans_to_host(
+        const std::vector<std::unique_ptr<llama_file>> & files,
+        const std::vector<llama_direct_host_span> & spans,
+        size_t max_alignment,
+        const char * tag) {
+    try {
+        (void) llama_direct_read_to_host(files, spans, max_alignment, tag);
+        return direct_io_status::ok;
+    } catch (const std::exception & e) {
+        LLAMA_LOG_WARN("%s: parallel direct read failed: %s\n", tag, e.what());
+        return direct_io_status::io_error;
+    } catch (...) {
+        LLAMA_LOG_WARN("%s: parallel direct read failed\n", tag);
+        return direct_io_status::io_error;
+    }
+}
+
+direct_io_status upload_direct_spans_to_device(
+        ggml_backend_dev_t dev,
+        ggml_backend_t caller_backend,
+        const std::vector<std::unique_ptr<llama_file>> & files,
+        const std::vector<llama_direct_device_span> & raw_spans,
+        size_t max_alignment) {
+    if (raw_spans.empty()) {
+        return direct_io_status::ok;
+    }
+
+    size_t total_bytes = 0;
+    for (const auto & s : raw_spans) {
+        total_bytes += s.len;
+    }
+    if (total_bytes == 0) {
+        return direct_io_status::ok;
+    }
+
+    const size_t chunk_bytes       = std::min<size_t>(LLAMA_DIRECT_UPLOAD_CHUNK_BYTES, total_bytes);
+    const size_t slot_usable_bytes = llama_direct_upload_slot_usable_bytes(chunk_bytes, max_alignment);
+    const size_t slot_alloc_bytes  = slot_usable_bytes + max_alignment;
+    const size_t est_chunks        = (total_bytes + chunk_bytes - 1) / chunk_bytes;
+    const size_t want_slots        = std::min<size_t>(
+        LLAMA_DIRECT_UPLOAD_SLOTS, std::max<size_t>(2, std::max(est_chunks, raw_spans.size())));
+
+    llama_direct_upload_ring ring;
+    if (!ring.init(dev, want_slots, /*min_slots=*/2, slot_alloc_bytes, caller_backend, "llama_dense_homes::hold")) {
+        return direct_io_status::unsupported;
+    }
+
+    try {
+        (void) llama_direct_upload_to_device(
+            ring, files, raw_spans, max_alignment, slot_usable_bytes, "llama_dense_homes::hold");
+        return direct_io_status::ok;
+    } catch (const std::exception & e) {
+        LLAMA_LOG_WARN("llama_dense_homes::hold: parallel direct upload failed: %s\n", e.what());
+        return direct_io_status::io_error;
+    } catch (...) {
+        LLAMA_LOG_WARN("llama_dense_homes::hold: parallel direct upload failed\n");
+        return direct_io_status::io_error;
+    }
+}
+
+} // namespace
 
 bool llama_ssd_device_streams(ggml_backend_dev_t dev) {
     if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
@@ -52,6 +175,32 @@ void llama_dense_homes::add(int il, ggml_backend_dev_t layer_dev, ggml_tensor * 
     l.il = il;
     l.matrices.push_back({t, t->buffer, t->data});
     l.host_bytes += ggml_nbytes(t);
+}
+
+void llama_dense_homes::add_file(
+        std::string path,
+        const void * base,
+        size_t bytes,
+        const llama_file * mapped_file) {
+    std::unique_ptr<llama_file> direct;
+    if (!path.empty()) {
+        try {
+            auto f = std::make_unique<llama_file>(path.c_str(), "rb", /*use_direct_io=*/true);
+            const size_t align = f->read_alignment();
+            const bool align_ok = align >= 1 && (align & (align - 1)) == 0;
+            const bool id_ok = !mapped_file || f->same_file(*mapped_file);
+            if (f->has_direct_io() && f->supports_concurrent_read() && align_ok && id_ok) {
+                direct = std::move(f);
+            } else if (!id_ok) {
+                LLAMA_LOG_WARN("%s: direct I/O handle for '%s' does not match mapped file identity; using mapping fallback\n",
+                    __func__, path.c_str());
+            }
+        } catch (...) {
+            direct.reset();
+        }
+    }
+    files_.push_back({ std::move(path), base, bytes });
+    direct_files_.push_back(std::move(direct));
 }
 
 void llama_dense_homes::note_unhomed_stream_matrix(const ggml_tensor * matrix) {
@@ -235,12 +384,50 @@ bool llama_dense_homes::pin_next() {
     char * base = static_cast<char *>(ggml_backend_buffer_get_base(pinned));
     const size_t pinned_sz = ggml_backend_buffer_get_size(pinned);
     layer & l = layers[idx];
+
+    std::vector<size_t> offsets(l.matrices.size(), 0);
+    std::vector<llama_direct_host_span> file_spans;
+    std::vector<size_t> mem_indices;
+    std::vector<bool> used_files(files_.size(), false);
     size_t offset = 0;
-    for (auto & m : l.matrices) {
-        std::memcpy(base + offset, m.tensor->data, ggml_nbytes(m.tensor));
+    for (size_t mi = 0; mi < l.matrices.size(); ++mi) {
+        auto & m = l.matrices[mi];
+        const size_t nbytes = ggml_nbytes(m.tensor);
+        offsets[mi] = offset;
+        size_t f_idx = 0;
+        size_t f_offs = 0;
+        if (!files_.empty() && find_mapped_file_span(files_, m.host_data, nbytes, f_idx, f_offs)) {
+            file_spans.push_back({ f_idx, f_offs, base + offset, nbytes });
+            used_files[f_idx] = true;
+        } else {
+            mem_indices.push_back(mi);
+        }
+        offset += GGML_PAD(nbytes, align);
+    }
+
+    bool file_loaded_direct = false;
+    if (!file_spans.empty()) {
+        size_t max_align = 1;
+        if (check_direct_handles(direct_files_, used_files, max_align)) {
+            const direct_io_status st = read_direct_spans_to_host(
+                direct_files_, file_spans, max_align, "llama_dense_homes::pin_next");
+            if (st == direct_io_status::io_error) {
+                ggml_backend_buffer_free(pinned);
+                return false;
+            }
+            file_loaded_direct = (st == direct_io_status::ok);
+        }
+    }
+
+    for (size_t mi = 0; mi < l.matrices.size(); ++mi) {
+        auto & m = l.matrices[mi];
+        const bool need_memcpy = !file_loaded_direct ||
+            std::find(mem_indices.begin(), mem_indices.end(), mi) != mem_indices.end();
+        if (need_memcpy) {
+            std::memcpy(base + offsets[mi], m.tensor->data, ggml_nbytes(m.tensor));
+        }
         m.tensor->buffer = pinned;
-        m.tensor->data = base + offset;
-        offset += GGML_PAD(ggml_nbytes(m.tensor), align);
+        m.tensor->data = base + offsets[mi];
         if (drop_pages) {
             drop_pages(m.host_data, ggml_nbytes(m.tensor));
         }
@@ -314,30 +501,51 @@ size_t llama_dense_homes::plan_hold(size_t budget) const {
     return planned;
 }
 
-size_t llama_dense_homes::hold(size_t budget) {
+size_t llama_dense_homes::hold(size_t budget, ggml_backend_t caller_backend) {
+    ggml_backend_dev_t target_dev = nullptr;
     ggml_backend_buffer_type_t buft = nullptr;
+    size_t start_pos = 0;
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
-        if (!dev) {
+        if (!dev || n_held >= order.size()) {
             return 0;
         }
+        target_dev = dev;
         buft = ggml_backend_dev_buffer_type(dev);
+        start_pos = n_held;
     }
     const size_t align = ggml_backend_buft_get_alignment(buft);
+
+    struct saved_binding {
+        ggml_backend_buffer_t buffer = nullptr;
+        void * data = nullptr;
+    };
+    struct planned_layer {
+        size_t idx = 0;
+        size_t bytes = 0;
+        ggml_backend_buffer_t copy = nullptr;
+        size_t copy_sz = 0;
+        bool had_pinned = false;
+        std::vector<saved_binding> saved;
+    };
+
+    // Phase 1: pre-allocate device buffers for as many consecutive layers in `order` as fit
+    // in `budget` (and succeed allocation + init_tensor), so all file reads can be sorted
+    // sequentially by file offset rather than seeking in bit-reversed layer order.
+    std::vector<planned_layer> planned;
     size_t held = 0;
-    for (;;) {
+    for (size_t pos = start_pos; pos < order.size(); ++pos) {
         size_t idx = SIZE_MAX;
         size_t bytes = 0;
+        bool had_pinned = false;
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
-            if (n_held >= order.size()) {
-                break;
-            }
-            idx = order[n_held];
+            idx = order[pos];
             bytes = device_bytes_locked(layers[idx]);
             if (bytes > budget - held) {
                 break;
             }
+            had_pinned = layers[idx].pinned != nullptr;
         }
         layer & l = layers[idx];
         ggml_backend_buffer_t copy = ggml_backend_buft_alloc_buffer(buft, bytes);
@@ -348,56 +556,192 @@ size_t llama_dense_homes::hold(size_t budget) {
         ggml_backend_buffer_set_usage(copy, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
         char * base = static_cast<char *>(ggml_backend_buffer_get_base(copy));
         const size_t copy_sz = ggml_backend_buffer_get_size(copy);
+
+        planned_layer pl;
+        pl.idx = idx;
+        pl.bytes = bytes;
+        pl.copy = copy;
+        pl.copy_sz = copy_sz;
+        pl.had_pinned = had_pinned;
+        pl.saved.reserve(l.matrices.size());
+
         size_t offset = 0;
         bool placed = true;
         for (auto & m : l.matrices) {
             ggml_tensor * t = m.tensor;
-            const void * from = t->data; // the pinned copy where there is one: it crosses the bus faster
+            pl.saved.push_back({ t->buffer, t->data });
             t->buffer = copy;
             t->data = base + offset;
             if (ggml_backend_buffer_init_tensor(copy, t) != GGML_STATUS_SUCCESS) {
                 placed = false;
                 break;
             }
-            ggml_backend_tensor_set(t, from, 0, ggml_nbytes(t));
             offset += GGML_PAD(ggml_backend_buft_get_alloc_size(buft, t), align);
         }
         if (!placed) {
-            // the matrices back where they stream from
-            size_t pinned_offset = 0;
-            const size_t pinned_align = l.pinned ? ggml_backend_buft_get_alignment(ggml_backend_buffer_get_type(l.pinned)) : 1;
-            for (auto & m : l.matrices) {
-                m.tensor->buffer = l.pinned ? l.pinned : m.host_buffer;
-                m.tensor->data = l.pinned ? static_cast<char *>(ggml_backend_buffer_get_base(l.pinned)) + pinned_offset :
-                    m.host_data;
-                pinned_offset += GGML_PAD(ggml_nbytes(m.tensor), pinned_align);
+            for (size_t mi = 0; mi < pl.saved.size(); ++mi) {
+                l.matrices[mi].tensor->buffer = pl.saved[mi].buffer;
+                l.matrices[mi].tensor->data   = pl.saved[mi].data;
             }
             ggml_backend_buffer_free(copy);
             break;
         }
-        ggml_backend_buffer_t old_pinned = nullptr;
-        {
-            std::lock_guard<std::mutex> lock(state_mutex_);
-            old_pinned = l.pinned;
-            l.pinned = nullptr;
-            l.pinned_bytes = 0;
-            l.copy = copy;
-            l.copy_bytes = copy_sz;
+        planned.push_back(std::move(pl));
+        held += bytes;
+    }
+
+    if (planned.empty()) {
+        return 0;
+    }
+
+    auto rollback_all = [&]() -> size_t {
+        for (auto & pl : planned) {
+            layer & l = layers[pl.idx];
+            for (size_t mi = 0; mi < pl.saved.size(); ++mi) {
+                l.matrices[mi].tensor->buffer = pl.saved[mi].buffer;
+                l.matrices[mi].tensor->data   = pl.saved[mi].data;
+            }
+            ggml_backend_buffer_free(pl.copy);
+            pl.copy = nullptr;
+        }
+        return 0;
+    };
+
+    // Phase 2: classify matrices into already-pinned host copies, direct-I/O file spans, and
+    // ordinary host-memory fallbacks.
+    struct copy_item {
+        ggml_tensor * tensor = nullptr;
+        const void *  from   = nullptr;
+        size_t        nbytes = 0;
+    };
+
+    const bool host_accessible_dev =
+        !ggml_backend_buffer_is_host(planned[0].copy) &&
+        ggml_backend_buffer_is_host_accessible(planned[0].copy);
+
+    std::vector<copy_item>                pinned_items;
+    std::vector<copy_item>                mem_items;
+    std::vector<copy_item>                file_fallback_items;
+    std::vector<llama_direct_device_span> file_dev_spans;
+    std::vector<llama_direct_host_span>   file_host_spans;
+    std::vector<bool>                     used_files(files_.size(), false);
+    bool all_host_accessible_ptrs = host_accessible_dev;
+
+    for (const auto & pl : planned) {
+        layer & l = layers[pl.idx];
+        for (size_t mi = 0; mi < l.matrices.size(); ++mi) {
+            auto & m = l.matrices[mi];
+            ggml_tensor * t = m.tensor;
+            const size_t nbytes = ggml_nbytes(t);
+            const void * from = pl.saved[mi].data;
+            if (pl.had_pinned) {
+                // Already hot in pinned host RAM: copy across PCIe without re-reading disk.
+                pinned_items.push_back({ t, from, nbytes });
+                continue;
+            }
+            size_t f_idx = 0;
+            size_t f_offs = 0;
+            if (!files_.empty() && find_mapped_file_span(files_, m.host_data, nbytes, f_idx, f_offs)) {
+                used_files[f_idx] = true;
+                file_dev_spans.push_back({ f_idx, f_offs, t, 0, nbytes });
+                if (all_host_accessible_ptrs && t->view_src == nullptr && t->data != nullptr) {
+                    file_host_spans.push_back({ f_idx, f_offs, t->data, nbytes });
+                } else {
+                    all_host_accessible_ptrs = false;
+                }
+                file_fallback_items.push_back({ t, from, nbytes });
+            } else {
+                mem_items.push_back({ t, from, nbytes });
+            }
+        }
+    }
+
+    // Phase 3: transfer file-backed matrices via parallel Direct I/O (zero-copy/direct-to-host
+    // on host-accessible UMA buffers, or multi-slot pinned async H2D on discrete GPUs), falling
+    // back to synchronous ggml_backend_tensor_set when Direct I/O or async upload is unavailable.
+    if (!file_dev_spans.empty()) {
+        size_t max_align = 1;
+        direct_io_status st = direct_io_status::unsupported;
+        if (check_direct_handles(direct_files_, used_files, max_align)) {
+            if (all_host_accessible_ptrs && !file_host_spans.empty()) {
+                st = read_direct_spans_to_host(
+                    direct_files_, file_host_spans, max_align, "llama_dense_homes::hold");
+            } else {
+                st = upload_direct_spans_to_device(
+                    target_dev, caller_backend, direct_files_, file_dev_spans, max_align);
+            }
+        }
+        if (st == direct_io_status::io_error) {
+            return rollback_all();
+        }
+        if (st == direct_io_status::unsupported) {
+            for (const auto & item : file_fallback_items) {
+                ggml_backend_tensor_set(item.tensor, item.from, 0, item.nbytes);
+            }
+        }
+    }
+
+    // Transfer matrices that were already pinned in host memory (pipelined async H2D when the
+    // caller supplies an idle matching backend with async + event support; synchronized before
+    // freeing old_pinned below).
+    if (!pinned_items.empty()) {
+        bool async_pinned_done = false;
+        if (caller_backend && ggml_backend_get_device(caller_backend) == target_dev) {
+            ggml_backend_dev_props props{};
+            ggml_backend_dev_get_props(target_dev, &props);
+            if (props.caps.async && props.caps.events) {
+                ggml_backend_event_t ev = ggml_backend_event_new(target_dev);
+                if (ev) {
+                    for (const auto & item : pinned_items) {
+                        ggml_backend_tensor_set_async(caller_backend, item.tensor, item.from, 0, item.nbytes);
+                    }
+                    ggml_backend_event_record(ev, caller_backend);
+                    ggml_backend_event_synchronize(ev);
+                    ggml_backend_event_free(ev);
+                    async_pinned_done = true;
+                }
+            }
+        }
+        if (!async_pinned_done) {
+            for (const auto & item : pinned_items) {
+                ggml_backend_tensor_set(item.tensor, item.from, 0, item.nbytes);
+            }
+        }
+    }
+
+    for (const auto & item : mem_items) {
+        ggml_backend_tensor_set(item.tensor, item.from, 0, item.nbytes);
+    }
+
+    // Phase 4: commit all held layers, then release superseded pinned buffers and mapped pages.
+    std::vector<ggml_backend_buffer_t> old_pinned_bufs;
+    old_pinned_bufs.reserve(planned.size());
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        for (const auto & pl : planned) {
+            layer & l = layers[pl.idx];
+            if (l.pinned) {
+                old_pinned_bufs.push_back(l.pinned);
+                l.pinned = nullptr;
+                l.pinned_bytes = 0;
+            }
+            l.copy = pl.copy;
+            l.copy_bytes = pl.copy_sz;
             ++n_held;
         }
-        if (old_pinned) {
-            ggml_backend_buffer_free(old_pinned);
-        }
-        if (drop_pages) {
+    }
+    for (ggml_backend_buffer_t b : old_pinned_bufs) {
+        ggml_backend_buffer_free(b);
+    }
+    if (drop_pages) {
+        for (const auto & pl : planned) {
+            const layer & l = layers[pl.idx];
             for (const auto & m : l.matrices) {
                 drop_pages(m.host_data, ggml_nbytes(m.tensor));
             }
         }
-        held += bytes;
     }
-    if (held > 0) {
-        generation_.fetch_add(1, std::memory_order_release);
-    }
+    generation_.fetch_add(1, std::memory_order_release);
     return held;
 }
 
