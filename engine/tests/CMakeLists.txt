@@ -1719,6 +1719,8 @@ llama_test(test-backend-ops NAME test-backend-ops-full LABEL backend-full ARGS t
 llama_test(test-backend-ops NAME backend_generic_sentinels ARGS test -b CPU -p name=generic_sentinels)
 set_property(TEST backend_generic_sentinels PROPERTY PASS_REGULAR_EXPRESSION "1/1 tests passed")
 inferssd_ci_test(test-backend-ops backend_generic_sentinels)
+llama_test(test-backend-ops NAME backend_ops_init_uniform_strided_int LABEL unit ARGS --test-init-uniform-strided-int)
+inferssd_ci_test(test-backend-ops backend_ops_init_uniform_strided_int)
 
 llama_build_and_test(test-model-load-cancel.cpp LABEL "model")
 llama_build_and_test(test-autorelease.cpp       LABEL "model")

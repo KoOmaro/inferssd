@@ -139,16 +139,37 @@ static void init_tensor_uniform(ggml_tensor * tensor, float min = -1.0f, float m
             }
         }
         ggml_backend_tensor_set(tensor, dataq.data(), 0, dataq.size());
-    } else if (tensor->type == GGML_TYPE_I8 || tensor->type == GGML_TYPE_I16 || tensor->type == GGML_TYPE_I32) {
+    } else if (tensor->type == GGML_TYPE_I8 || tensor->type == GGML_TYPE_I16) {
         // This is going to create some weird integers though.
-        ggml_backend_tensor_set(tensor, data.data(), 0, ggml_nbytes(tensor));
+        ggml_backend_tensor_set(tensor, data.data(), 0, nels * ggml_type_size(tensor->type));
     } else if (tensor->type == GGML_TYPE_I64) {
         // Integers with a size of 8 bytes can be set by mirroring the float data, the specific values are again not really meaningful.
-        const size_t nbytes_half = ggml_nbytes(tensor)/2;
+        const size_t nbytes_half = nels * sizeof(float);
         ggml_backend_tensor_set(tensor, data.data(), 0*nbytes_half, nbytes_half);
         ggml_backend_tensor_set(tensor, data.data(), 1*nbytes_half, nbytes_half);
     } else {
         GGML_ABORT("fatal error");
+    }
+}
+
+static void test_init_uniform_strided_int() {
+    for (ggml_type type : { GGML_TYPE_I8, GGML_TYPE_I16, GGML_TYPE_I64 }) {
+        ggml_context_ptr ctx(ggml_init({ 2 * ggml_tensor_overhead(), nullptr, true }));
+        GGML_ASSERT(ctx);
+        ggml_tensor * base = ggml_new_tensor_2d(ctx.get(), type, 4, 2);
+        ggml_tensor * view = ggml_view_2d(ctx.get(), base, 2, 2, base->nb[1], 0);
+        ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_cpu_buffer_type()));
+        GGML_ASSERT(buf);
+
+        // The view spans six elements. A packed upload must change only the first four.
+        // For I8 and I16 even the old span fits in the float vector, so this catches it without ASan.
+        ggml_backend_buffer_clear(buf.get(), 0xff);
+        init_tensor_uniform(view, 0.0f, 0.0f);
+        const auto * bytes = static_cast<const uint8_t *>(base->data);
+        const size_t packed = 4 * ggml_type_size(type);
+        for (size_t i = 0; i < ggml_nbytes(base); ++i) {
+            GGML_ASSERT(bytes[i] == (i < packed ? 0 : 0xff));
+        }
     }
 }
 
@@ -12107,6 +12128,7 @@ static void show_test_coverage() {
 static void usage(char ** argv) {
     printf("Usage: %s [mode] [-o <op,..>] [-b <backend>] [-p <params regex>] [--output <console|sql|csv>] [--list-ops]", argv[0]);
     printf(" [--show-coverage] [--test-file <path>]\n");
+    printf("       %s --test-init-uniform-strided-int\n", argv[0]);
     printf("    valid modes:\n");
     printf("      - test (default, compare with CPU backend for correctness)\n");
     printf("      - grad (compare gradients from backpropagation with method of finite differences)\n");
@@ -12121,6 +12143,11 @@ static void usage(char ** argv) {
 }
 
 int main(int argc, char ** argv) {
+    if (argc == 2 && strcmp(argv[1], "--test-init-uniform-strided-int") == 0) {
+        test_init_uniform_strided_int();
+        return 0;
+    }
+
     test_mode mode = MODE_TEST;
     output_formats output_format = CONSOLE;
     const char * op_names_filter = nullptr;
