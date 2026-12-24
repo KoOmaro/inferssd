@@ -4350,6 +4350,7 @@ static size_t mmq_get_nbytes_shared(const int mmq_x, const int mmq_y, const int 
 #include "mmq-q8-fast.cuh"
 #include "mmq-q4k-fast.cuh"
 #include "mmq-nvfp4-fast.cuh"
+#include "mmq-moe-fast.cuh"
 
 static inline bool mmq_use_stream_k(const int cc) {
     return (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_VOLTA)
@@ -4363,6 +4364,7 @@ enum mmq_launch_mode {
     MMQ_LAUNCH_Q4_K_FAST_SPLIT_K,
     MMQ_LAUNCH_NVFP4_FAST_2D,
     MMQ_LAUNCH_NVFP4_FAST_STREAM_K,
+    MMQ_LAUNCH_MOE_FAST_CPASYNC,
 };
 
 struct mmq_plan_input {
@@ -4381,6 +4383,7 @@ struct mmq_plan_input {
     const void * y;
     bool    nvfp4_act_eligible = false;
     enum ggml_prec prec_src1 = GGML_PREC_DEFAULT;
+    bool    has_x_channel_ids = false;
 };
 
 struct mmq_launch_plan {
@@ -4664,6 +4667,20 @@ static inline mmq_launch_plan mmq_make_launch_plan(const int id, const mmq_plan_
 #endif // defined(CUDART_VERSION) && CUDART_VERSION >= 12080
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
+        if (ggml_cuda_moe_fast_eligible<type>(
+                id, cc, mmq_x, in.has_ids, in.has_x_channel_ids,
+                in.ncols_x, in.nrows_x, in.ncols_dst,
+                in.nchannels_x, in.nchannels_y, in.nsamples_y,
+                in.stride_row_x_bytes, in.x, in.y)) {
+            plan.mode          = MMQ_LAUNCH_MOE_FAST_CPASYNC;
+            plan.fixup_needed  = false;
+            plan.scratch_elems = 0;
+        }
+    }
+#endif
+
     if (plan.scratch_elems > 0) {
         plan.scratch_pool_bytes = ggml_cuda_pool_alloc_size(plan.scratch_elems * sizeof(float));
     }
@@ -4693,6 +4710,7 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
         args.y,
         args.nvfp4_fast_act,
         args.prec_src1,
+        args.x_channel_ids != nullptr,
     };
     const mmq_launch_plan plan = mmq_make_launch_plan<type, mmq_x>(id, plan_in);
     GGML_ASSERT(!args.nvfp4_fast_act ||
@@ -4747,6 +4765,14 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     }
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
+        if (plan.mode == MMQ_LAUNCH_MOE_FAST_CPASYNC) {
+            GGML_ASSERT(args.ids_dst != nullptr && args.expert_bounds != nullptr);
+            ggml_cuda_launch_moe_fast_cpasync<type>(
+                args, ggml_cuda_info().devices[id].nsm, stream);
+            return;
+        }
+    }
     if constexpr (type == GGML_TYPE_Q4_K && ggml_cuda_q4_k_fast::q4_k_fast_bn_supported(mmq_x)) {
         if (plan.mode == MMQ_LAUNCH_Q4_K_FAST_SPLIT_K) {
             ggml_cuda_q4_k_fast::launch_q4_k_fast_split_k<mmq_x>(
@@ -4850,6 +4876,18 @@ void mul_mat_q_case(ggml_backend_cuda_context & ctx, const mmq_args & args, cuda
     const int warp_size = ggml_cuda_info().devices[id].warp_size;
     const int nwarps    = mmq_get_nwarps_host(cc, warp_size);
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
+        if (ggml_cuda_moe_fast_eligible<type>(
+                id, cc, 8, args.ids_dst != nullptr, args.x_channel_ids != nullptr,
+                args.ncols_x, args.nrows_x, args.ncols_dst,
+                args.nchannels_x, args.nchannels_y, args.nsamples_y,
+                args.stride_row_x * (int64_t) ggml_type_size(type), args.x, args.y)) {
+            launch_mul_mat_q<type, 8>(ctx, args, stream);
+            return;
+        }
+    }
+#endif
     const int mmq_x_best = mmq_select_x<type>(args.ncols_max, cc, smpbo, warp_size, nwarps);
 
     switch (mmq_x_best) {
@@ -4883,6 +4921,17 @@ mmq_launch_plan mul_mat_q_plan(const int id, const mmq_plan_input & in) {
     const int warp_size = ggml_cuda_info().devices[id].warp_size;
     const int nwarps    = mmq_get_nwarps_host(cc, warp_size);
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
+        if (ggml_cuda_moe_fast_eligible<type>(
+                id, cc, 8, in.has_ids, in.has_x_channel_ids,
+                in.ncols_x, in.nrows_x, in.ncols_dst,
+                in.nchannels_x, in.nchannels_y, in.nsamples_y,
+                in.stride_row_x_bytes, in.x, in.y)) {
+            return mmq_make_launch_plan<type, 8>(id, in);
+        }
+    }
+#endif
     const int mmq_x_best = mmq_select_x<type>(in.ncols_max, cc, smpbo, warp_size, nwarps);
 
     switch (mmq_x_best) {
