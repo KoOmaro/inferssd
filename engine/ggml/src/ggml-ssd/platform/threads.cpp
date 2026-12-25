@@ -62,11 +62,23 @@ static void set_why(std::string * why, std::string text) {
     if (why) { *why = std::move(text); }
 }
 
-bool pin_current_thread(const cpu_list & cpus) {
+#if defined(__linux__) || defined(__FreeBSD__)
+static std::string format_cpus(const cpu_list & cpus) {
+    std::string text = "[";
+    for (size_t i = 0; i < cpus.size(); ++i) {
+        if (i) { text += ","; }
+        text += std::to_string(cpus[i]);
+    }
+    text += "]";
+    return text;
+}
+#endif
+
+bool pin_current_thread(const cpu_list & cpus, std::string * why) {
 #if defined(_WIN32)
-    return pin_thread(GetCurrentThread(), cpus);
+    return pin_thread(GetCurrentThread(), cpus, why);
 #else
-    return pin_thread(pthread_self(), cpus);
+    return pin_thread(pthread_self(), cpus, why);
 #endif
 }
 
@@ -91,16 +103,43 @@ bool current_thread_cpus(cpu_list & cpus, std::string * why) { return process_cp
 
 pin_policy thread_pinning() { return pin_policy::exact; }
 
-bool pin_thread(std::thread::native_handle_type thread, const cpu_list & cpus) {
+static std::string format_cpuset(const cpu_set_t & set) {
+    cpu_list list;
+    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+        if (CPU_ISSET(cpu, &set)) { list.push_back(cpu); }
+    }
+    return format_cpus(list);
+}
+
+bool pin_thread(std::thread::native_handle_type thread, const cpu_list & cpus, std::string * why) {
     if (cpus.empty()) { return true; }
     cpu_set_t wanted, actual;
     CPU_ZERO(&wanted);
     for (int cpu : cpus) {
-        if (cpu < 0 || cpu >= CPU_SETSIZE) { return false; }
+        if (cpu < 0 || cpu >= CPU_SETSIZE) {
+            set_why(why, "CPU " + std::to_string(cpu) + " outside 0.." + std::to_string(CPU_SETSIZE - 1));
+            return false;
+        }
         CPU_SET(cpu, &wanted);
     }
-    return pthread_setaffinity_np(thread, sizeof(wanted), &wanted) == 0 &&
-        pthread_getaffinity_np(thread, sizeof(actual), &actual) == 0 && CPU_EQUAL(&wanted, &actual);
+    const int set_err = pthread_setaffinity_np(thread, sizeof(wanted), &wanted);
+    if (set_err != 0) {
+        set_why(why, "pthread_setaffinity_np(cpus=" + format_cpus(cpus) + ") failed: errno " +
+                     std::to_string(set_err) + " (" + std::strerror(set_err) + ")");
+        return false;
+    }
+    const int get_err = pthread_getaffinity_np(thread, sizeof(actual), &actual);
+    if (get_err != 0) {
+        set_why(why, "pthread_getaffinity_np(cpus=" + format_cpus(cpus) + ") failed: errno " +
+                     std::to_string(get_err) + " (" + std::strerror(get_err) + ")");
+        return false;
+    }
+    if (!CPU_EQUAL(&wanted, &actual)) {
+        set_why(why, "thread affinity read-back mismatch: wanted=" + format_cpuset(wanted) +
+                     " actual=" + format_cpuset(actual));
+        return false;
+    }
+    return true;
 }
 
 // The kernel scheduler needs no hints; Linux behaviour stays as it is.
@@ -173,7 +212,7 @@ bool current_thread_cpus(cpu_list & cpus, std::string * why) { return process_cp
 // macOS has no thread affinity; QoS roles steer cluster placement instead.
 pin_policy thread_pinning() { return pin_policy::no_op; }
 
-bool pin_thread(std::thread::native_handle_type, const cpu_list &) { return true; }
+bool pin_thread(std::thread::native_handle_type, const cpu_list &, std::string *) { return true; }
 
 bool set_thread_role(thread_role role) {
     const qos_class_t qos = role == thread_role::io ? QOS_CLASS_USER_INITIATED : QOS_CLASS_UTILITY;
@@ -248,16 +287,43 @@ bool current_thread_cpus(cpu_list & cpus, std::string * why) { return process_cp
 
 pin_policy thread_pinning() { return pin_policy::exact; }
 
-bool pin_thread(std::thread::native_handle_type thread, const cpu_list & cpus) {
+static std::string format_cpuset(const cpuset_t & set) {
+    cpu_list list;
+    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+        if (CPU_ISSET(cpu, &set)) { list.push_back(cpu); }
+    }
+    return format_cpus(list);
+}
+
+bool pin_thread(std::thread::native_handle_type thread, const cpu_list & cpus, std::string * why) {
     if (cpus.empty()) { return true; }
     cpuset_t wanted, actual;
     CPU_ZERO(&wanted);
     for (int cpu : cpus) {
-        if (cpu < 0 || cpu >= CPU_SETSIZE) { return false; }
+        if (cpu < 0 || cpu >= CPU_SETSIZE) {
+            set_why(why, "CPU " + std::to_string(cpu) + " outside 0.." + std::to_string(CPU_SETSIZE - 1));
+            return false;
+        }
         CPU_SET(cpu, &wanted);
     }
-    return pthread_setaffinity_np(thread, sizeof(wanted), &wanted) == 0 &&
-        pthread_getaffinity_np(thread, sizeof(actual), &actual) == 0 && CPU_EQUAL(&wanted, &actual);
+    const int set_err = pthread_setaffinity_np(thread, sizeof(wanted), &wanted);
+    if (set_err != 0) {
+        set_why(why, "pthread_setaffinity_np(cpus=" + format_cpus(cpus) + ") failed: errno " +
+                     std::to_string(set_err) + " (" + std::strerror(set_err) + ")");
+        return false;
+    }
+    const int get_err = pthread_getaffinity_np(thread, sizeof(actual), &actual);
+    if (get_err != 0) {
+        set_why(why, "pthread_getaffinity_np(cpus=" + format_cpus(cpus) + ") failed: errno " +
+                     std::to_string(get_err) + " (" + std::strerror(get_err) + ")");
+        return false;
+    }
+    if (!CPU_EQUAL(&wanted, &actual)) {
+        set_why(why, "thread affinity read-back mismatch: wanted=" + format_cpuset(wanted) +
+                     " actual=" + format_cpuset(actual));
+        return false;
+    }
+    return true;
 }
 
 bool set_thread_role(thread_role) { return true; }
@@ -316,6 +382,12 @@ void wake_all(const std::atomic<uint32_t> & word) noexcept {
 
 #elif defined(_WIN32)
 
+static std::string hex_mask(uint64_t mask) {
+    char buf[24];
+    std::snprintf(buf, sizeof(buf), "0x%llx", static_cast<unsigned long long>(mask));
+    return std::string(buf);
+}
+
 // A Windows processor number has a group and a local index in 0..63.
 constexpr int group_width = 64;
 using windows_cpu_sets = detail::windows_cpu_sets<ULONG>;
@@ -373,10 +445,19 @@ constexpr int mask_bits = int(sizeof(DWORD_PTR) * 8);
 
 static bool single_group() { return GetActiveProcessorGroupCount() == 1; }
 
-static bool process_mask(DWORD_PTR & mask) {
+static bool process_mask(DWORD_PTR & mask, std::string * why = nullptr) {
     DWORD_PTR system = 0;
     mask = 0;
-    return GetProcessAffinityMask(GetCurrentProcess(), &mask, &system) && mask != 0;
+    if (!GetProcessAffinityMask(GetCurrentProcess(), &mask, &system)) {
+        const DWORD err = GetLastError();
+        set_why(why, "GetProcessAffinityMask failed: error " + std::to_string(err));
+        return false;
+    }
+    if (mask == 0) {
+        set_why(why, "GetProcessAffinityMask returned zero process mask (system=" + hex_mask(system) + ")");
+        return false;
+    }
+    return true;
 }
 
 // Windows 10 can start this process in just one group, and Windows 11 can schedule
@@ -397,8 +478,7 @@ static bool grouped_process_cpus(USHORT group_count, cpu_list & cpus, std::strin
         return false;
     }
     DWORD_PTR mask = ~DWORD_PTR(0);
-    if (count == 1 && !process_mask(mask)) {
-        set_why(why, "GetProcessAffinityMask failed: error " + std::to_string(GetLastError()));
+    if (count == 1 && !process_mask(mask, why)) {
         return false;
     }
     cpu_list hard;
@@ -436,8 +516,12 @@ bool process_cpus(cpu_list & cpus, std::string * why) {
     const WORD groups = GetActiveProcessorGroupCount();
     if (groups > 1) { return grouped_process_cpus(groups, cpus, why); }
     DWORD_PTR mask = 0;
-    if (!groups || !process_mask(mask)) {
-        set_why(why, "cannot read process affinity: error " + std::to_string(GetLastError()));
+    if (!groups) {
+        const DWORD err = GetLastError();
+        set_why(why, "GetActiveProcessorGroupCount returned 0: error " + std::to_string(err));
+        return false;
+    }
+    if (!process_mask(mask, why)) {
         return false;
     }
     for (int cpu = 0; cpu < mask_bits; ++cpu) {
@@ -458,25 +542,36 @@ static bool cpu_mask(const cpu_list & cpus, DWORD_PTR & mask) {
 }
 
 // A thread's selected CPU Sets as a group-0 mask (0: none selected).
-static bool selected_mask(HANDLE thread, const cpu_set_table & sets, DWORD_PTR & mask) {
+static bool selected_mask(HANDLE thread, const cpu_set_table & sets, DWORD_PTR & mask, std::string * why = nullptr) {
     std::vector<ULONG> ids(sets.id.size());
     ULONG count = 0;
-    if (!GetThreadSelectedCpuSets(thread, ids.data(), ULONG(ids.size()), &count)) { return false; }
+    if (!GetThreadSelectedCpuSets(thread, ids.data(), ULONG(ids.size()), &count)) {
+        const DWORD err = GetLastError();
+        set_why(why, "GetThreadSelectedCpuSets failed: error " + std::to_string(err));
+        return false;
+    }
     mask = 0;
     for (ULONG i = 0; i < count; ++i) {
         const auto at = std::find(sets.id.begin(), sets.id.end(), ids[i]);
-        if (at == sets.id.end()) { return false; }
+        if (at == sets.id.end()) {
+            set_why(why, "GetThreadSelectedCpuSets returned unmapped CPU Set ID " + std::to_string(ids[i]));
+            return false;
+        }
         mask |= DWORD_PTR(1) << (at - sets.id.begin());
     }
     return true;
 }
 
-static bool select_mask(HANDLE thread, const cpu_set_table & sets, DWORD_PTR mask) {
+static bool select_mask(HANDLE thread, const cpu_set_table & sets, DWORD_PTR mask, DWORD * err_out = nullptr) {
     std::vector<ULONG> ids;
     for (size_t cpu = 0; cpu < sets.id.size(); ++cpu) {
         if ((mask >> cpu) & 1) { ids.push_back(*sets.id[cpu]); }
     }
-    return SetThreadSelectedCpuSets(thread, ids.empty() ? nullptr : ids.data(), ULONG(ids.size())) != 0;
+    if (!SetThreadSelectedCpuSets(thread, ids.empty() ? nullptr : ids.data(), ULONG(ids.size()))) {
+        if (err_out) { *err_out = GetLastError(); }
+        return false;
+    }
+    return true;
 }
 
 // The hard affinity, narrowed by the selected CPU Sets when they meet it; the
@@ -489,15 +584,19 @@ bool current_thread_cpus(cpu_list & cpus, std::string * why) {
     }
     const HANDLE thread = GetCurrentThread();
     GROUP_AFFINITY hard = {};
-    if (!GetThreadGroupAffinity(thread, &hard) || hard.Group != 0) {
-        set_why(why, "GetThreadGroupAffinity failed: error " + std::to_string(GetLastError()));
+    if (!GetThreadGroupAffinity(thread, &hard)) {
+        const DWORD err = GetLastError();
+        set_why(why, "GetThreadGroupAffinity failed: error " + std::to_string(err));
+        return false;
+    }
+    if (hard.Group != 0) {
+        set_why(why, "thread belongs to processor group " + std::to_string(hard.Group));
         return false;
     }
     DWORD_PTR mask = DWORD_PTR(hard.Mask), selected = 0;
     const auto & sets = cpu_sets();
     if (sets.available) {
-        if (!selected_mask(thread, sets, selected)) {
-            set_why(why, "GetThreadSelectedCpuSets failed: error " + std::to_string(GetLastError()));
+        if (!selected_mask(thread, sets, selected, why)) {
             return false;
         }
         if (mask & selected) { mask &= selected; }
@@ -508,26 +607,76 @@ bool current_thread_cpus(cpu_list & cpus, std::string * why) {
     return true;
 }
 
-bool pin_thread(std::thread::native_handle_type handle, const cpu_list & cpus) {
+bool pin_thread(std::thread::native_handle_type handle, const cpu_list & cpus, std::string * why) {
     if (cpus.empty()) { return true; }
-    if (!single_group()) { return false; }
+    if (!single_group()) {
+        set_why(why, "active processor group count is " + std::to_string(GetActiveProcessorGroupCount()));
+        return false;
+    }
     const HANDLE thread = static_cast<HANDLE>(handle);
     DWORD_PTR wanted = 0, allowed = 0;
     // Like a Linux mask outside the allowed set, CPUs the process may not use are refused.
-    if (!cpu_mask(cpus, wanted) || !process_mask(allowed) || (wanted & ~allowed) != 0) { return false; }
+    if (!cpu_mask(cpus, wanted)) {
+        set_why(why, "requested CPU outside group-0 mask 0.." + std::to_string(mask_bits - 1));
+        return false;
+    }
+    if (!process_mask(allowed, why)) {
+        return false;
+    }
+    if ((wanted & ~allowed) != 0) {
+        set_why(why, "requested mask " + hex_mask(wanted) + " exceeds process affinity mask " + hex_mask(allowed));
+        return false;
+    }
     const auto & sets = cpu_sets();
     GROUP_AFFINITY saved = {}, affinity = {}, actual = {};
     DWORD_PTR saved_selected = 0, selected = 0;
-    if (!GetThreadGroupAffinity(thread, &saved) || saved.Group != 0 ||
-            (sets.available && !selected_mask(thread, sets, saved_selected))) { return false; }
+    if (!GetThreadGroupAffinity(thread, &saved)) {
+        const DWORD err = GetLastError();
+        set_why(why, "GetThreadGroupAffinity failed: error " + std::to_string(err));
+        return false;
+    }
+    if (saved.Group != 0) {
+        set_why(why, "thread belongs to processor group " + std::to_string(saved.Group));
+        return false;
+    }
+    if (sets.available && !selected_mask(thread, sets, saved_selected, why)) {
+        return false;
+    }
     affinity.Mask = KAFFINITY(wanted);
     affinity.Group = 0;
     // CPU Sets are a scheduler preference: a parked core may be ignored even
     // when the selected IDs read back correctly. Hard affinity makes the pin exact.
-    if (!SetThreadGroupAffinity(thread, &affinity, nullptr)) { return false; }
-    if (GetThreadGroupAffinity(thread, &actual) && actual.Group == 0 && actual.Mask == affinity.Mask &&
-            (!sets.available || (select_mask(thread, sets, wanted) &&
-                selected_mask(thread, sets, selected) && selected == wanted))) { return true; }
+    if (!SetThreadGroupAffinity(thread, &affinity, nullptr)) {
+        const DWORD err = GetLastError();
+        set_why(why, "SetThreadGroupAffinity(mask=" + hex_mask(wanted) + ", allowed=" + hex_mask(allowed) +
+                     ") failed: error " + std::to_string(err));
+        return false;
+    }
+    bool ok = false;
+    std::string reason;
+    DWORD set_cpu_err = 0;
+    if (!GetThreadGroupAffinity(thread, &actual)) {
+        const DWORD err = GetLastError();
+        reason = "GetThreadGroupAffinity read-back failed: error " + std::to_string(err);
+    } else if (actual.Group != 0 || actual.Mask != affinity.Mask) {
+        reason = "GetThreadGroupAffinity read-back mismatch: group=" + std::to_string(actual.Group) +
+                 " actual=" + hex_mask(actual.Mask) + " wanted=" + hex_mask(wanted) +
+                 " allowed=" + hex_mask(allowed);
+    } else if (!sets.available) {
+        ok = true;
+    } else if (!select_mask(thread, sets, wanted, &set_cpu_err)) {
+        reason = "SetThreadSelectedCpuSets(mask=" + hex_mask(wanted) + ", allowed=" + hex_mask(allowed) +
+                 ") failed: error " + std::to_string(set_cpu_err);
+    } else if (!selected_mask(thread, sets, selected, &reason)) {
+        if (reason.empty()) { reason = "GetThreadSelectedCpuSets read-back failed"; }
+    } else if (selected != wanted) {
+        reason = "GetThreadSelectedCpuSets read-back mismatch: actual=" + hex_mask(selected) +
+                 " wanted=" + hex_mask(wanted) + " allowed=" + hex_mask(allowed);
+    } else {
+        ok = true;
+    }
+    if (ok) { return true; }
+    set_why(why, std::move(reason));
     SetThreadGroupAffinity(thread, &saved, nullptr);
     if (sets.available) { select_mask(thread, sets, saved_selected); }
     return false;
