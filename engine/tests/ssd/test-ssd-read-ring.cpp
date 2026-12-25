@@ -2,6 +2,7 @@
 // checked byte for byte, bytes to skip, the end of file, a bad descriptor,
 // drain, the counters, and fixed buffers. Windows runs both of its backends.
 #include "io/pool-ring.h"
+#include "io/ring-common.h"
 #include "platform/file.h"
 #if defined(__linux__)
 #include "io/linux-ring.h"
@@ -337,6 +338,77 @@ int main(int argc, char ** argv) {
     ssd::platform::close_fd(fd);
     std::error_code ignored;
     fs::remove_all(dir, ignored);
+    {
+        // Verify Windows read-ring diagnostic formatting preserves raw NTSTATUS/HRESULT/Win32
+        // codes and memory/commit snapshots in bounded stack storage with no heap allocation.
+        char buf[512];
+        const auto fmt = [&](const ssd::io::detail::win_io_error_info & info) {
+            const size_t n = ssd::io::detail::format_win_io_error(info, buf, sizeof(buf));
+            CHECK(n > 0 && n < sizeof(buf) && buf[n] == '\0');
+            return std::string(buf, n);
+        };
+
+        ssd::io::detail::win_io_error_info nt_oom {};
+        nt_oom.backend = "ioring";
+        nt_oom.op = "collect";
+        nt_oom.hresult = 0xD0000017u; // FACILITY_NT_BIT | STATUS_NO_MEMORY
+        nt_oom.mapped_res = -ENOMEM;
+        nt_oom.tag = 7;
+        nt_oom.inflight = 3;
+        nt_oom.registered_buffers = 16;
+        nt_oom.registered_files = 2;
+        nt_oom.has_sys_mem = true;
+        nt_oom.avail_phys_bytes = 512ull << 20;
+        nt_oom.total_phys_bytes = 16384ull << 20;
+        nt_oom.avail_page_bytes = 128ull << 20;
+        nt_oom.total_page_bytes = 20480ull << 20;
+        nt_oom.has_proc_mem = true;
+        nt_oom.proc_commit_bytes = 4096ull << 20;
+        nt_oom.proc_ws_bytes = 2048ull << 20;
+        const std::string nt_line = fmt(nt_oom);
+        CHECK(nt_line.find("backend=ioring") != std::string::npos);
+        CHECK(nt_line.find("hr=0xd0000017") != std::string::npos);
+        CHECK(nt_line.find("ntstatus=0xc0000017") != std::string::npos);
+        CHECK(nt_line.find("win32=0") != std::string::npos);
+        CHECK(nt_line.find("mapped_errno=" + std::to_string(ENOMEM)) != std::string::npos);
+        CHECK(nt_line.find("avail_commit_mib=128.0") != std::string::npos);
+        CHECK(nt_line.find("proc_commit_mib=4096.0") != std::string::npos);
+
+        ssd::io::detail::win_io_error_info nt_res {};
+        nt_res.backend = "ioring";
+        nt_res.op = "collect";
+        nt_res.hresult = 0xD000009Au; // FACILITY_NT_BIT | STATUS_INSUFFICIENT_RESOURCES
+        nt_res.mapped_res = -ENOMEM;
+        const std::string res_line = fmt(nt_res);
+        CHECK(res_line.find("ntstatus=0xc000009a") != std::string::npos);
+
+        ssd::io::detail::win_io_error_info hr_win32 {};
+        hr_win32.backend = "ioring";
+        hr_win32.op = "collect";
+        hr_win32.hresult = 0x800705AAu; // HRESULT_FROM_WIN32(ERROR_NO_SYSTEM_RESOURCES = 1450)
+        hr_win32.mapped_res = -ENOMEM;
+        const std::string w32_line = fmt(hr_win32);
+        CHECK(w32_line.find("ntstatus=0x00000000") != std::string::npos);
+        CHECK(w32_line.find("win32=1450") != std::string::npos);
+        CHECK(w32_line.find("mapped_errno=" + std::to_string(ENOMEM)) != std::string::npos);
+
+        ssd::io::detail::win_io_error_info ov {};
+        ov.backend = "overlapped";
+        ov.op = "start";
+        ov.win32_error = 1455u; // ERROR_COMMITMENT_LIMIT (mapped to -EIO by errno_from_win32)
+        ov.mapped_res = -EIO;
+        const std::string ov_line = fmt(ov);
+        CHECK(ov_line.find("backend=overlapped") != std::string::npos);
+        CHECK(ov_line.find("op=start") != std::string::npos);
+        CHECK(ov_line.find("win32=1455") != std::string::npos);
+        CHECK(ov_line.find("mapped_errno=" + std::to_string(EIO)) != std::string::npos);
+
+        // Verify bounded truncation on a small stack buffer never overruns or throws.
+        char tiny[32];
+        const size_t tiny_n = ssd::io::detail::format_win_io_error(nt_oom, tiny, sizeof(tiny));
+        CHECK(tiny_n == sizeof(tiny) - 1 && tiny[tiny_n] == '\0');
+    }
+
     if (failures) {
         std::fprintf(stderr, "test-ssd-read-ring: %d failure(s)\n", failures);
         return 1;
