@@ -230,6 +230,22 @@ add_test(NAME ssd_query_hub_options_tag_syntax COMMAND test-ssd-backend-free-que
     [=[{"files":["Model-Q4_K_M+LoRA.gguf","Model-Q8_0.gguf"]}]=])
 add_test(NAME ssd_query_hub_options_partial_projector COMMAND test-ssd-backend-free-query --ssd-hub-options
     [=[{"files":["Good-Q8_0.gguf","vision/Model-Q8_0.gguf","vision/mmproj-Model-F16-00001-of-00002.gguf","mtp-Good-Q8_0.gguf"]}]=])
+add_test(NAME ssd_query_hub_options_projector_family_reject COMMAND test-ssd-backend-free-query --ssd-hub-options
+    [=[{"files":["Qwen3.5-4B.i1-Q4_K_M.gguf","Qwen3.5-4B-heretic.i1-Q4_K_M.gguf","Qwen3.5-0.8B-Q4_K_M.gguf","Qwen3.5-0.8B-mmproj-F16.gguf"]}]=])
+add_test(NAME ssd_query_hub_options_projector_family_match COMMAND test-ssd-backend-free-query --ssd-hub-options
+    [=[{"files":["Qwen3.5-4B.i1-Q4_K_M.gguf","Qwen3.5-4B-mmproj-F16.gguf","gemma-4-E4B_q4_0-it.gguf","gemma-4-E4B-it-mmproj.gguf","Other-Q4_K_M.gguf"]}]=])
+add_test(NAME ssd_query_hub_options_projector_generic_fallback COMMAND test-ssd-backend-free-query --ssd-hub-options
+    [=[{"files":["UD-Q4_K_M/Model-UD-Q4_K_M-00001-of-00002.gguf","UD-Q4_K_M/Model-UD-Q4_K_M-00002-of-00002.gguf","mmproj-F16.gguf","Other-mmproj-F16.gguf"]}]=])
+add_test(NAME ssd_query_hub_options_projector_mmproj_model COMMAND test-ssd-backend-free-query --ssd-hub-options
+    [=[{"files":["gemma-3-4b-it-Q4_K_M.gguf","mmproj-model-f16.gguf"]}]=])
+add_test(NAME ssd_query_hub_options_projector_llava_model COMMAND test-ssd-backend-free-query --ssd-hub-options
+    [=[{"files":["llava-v1.5-7b-Q4_K_M.gguf","llava-v1.5-13b-Q4_K_M.gguf","llava-v1.5-7b-mmproj-model-f16.gguf"]}]=])
+add_test(NAME ssd_query_hub_options_projector_prefixed_base COMMAND test-ssd-backend-free-query --ssd-hub-options
+    [=[{"files":["Llama-3.2-1B-Instruct-Q8_0.gguf","Llama-3.2-3B-Instruct-Q8_0.gguf","mmproj-ultravox-v0_5-llama-3_2-1b-f16.gguf"]}]=])
+add_test(NAME ssd_query_hub_options_projector_variant_order_a COMMAND test-ssd-backend-free-query --ssd-hub-options
+    [=[{"files":["gemma-4-E4B_q4_0_it.gguf","gemma-4-E4B_q4_0_pt-mmproj-F16.gguf","gemma-4-E4B_q4_0_it-mmproj-F16.gguf"]}]=])
+add_test(NAME ssd_query_hub_options_projector_variant_order_b COMMAND test-ssd-backend-free-query --ssd-hub-options
+    [=[{"files":["gemma-4-E4B_q4_0_it.gguf","gemma-4-E4B_q4_0_it-mmproj-F16.gguf","gemma-4-E4B_q4_0_pt-mmproj-F16.gguf"]}]=])
 add_test(NAME ssd_query_version COMMAND test-ssd-backend-free-query --version)
 set_tests_properties(ssd_query_schema ssd_query_schema_underscore PROPERTIES PASS_REGULAR_EXPRESSION "InferSSD settings v1")
 set_tests_properties(ssd_query_model_facts PROPERTIES PASS_REGULAR_EXPRESSION "absent[.]gguf: ")
@@ -253,13 +269,35 @@ set_tests_properties(ssd_query_hub_options_tag_syntax PROPERTIES PASS_REGULAR_EX
 # a projector split with a shard missing leaves its option without a projector, and every other result standing
 set_tests_properties(ssd_query_hub_options_partial_projector PROPERTIES PASS_REGULAR_EXPRESSION
     [=[{"options":\[{"quant":"Good-Q8_0","model":\["Good-Q8_0\.gguf"\],"projector":\[\]},{"quant":"Model-Q8_0","model":\["vision/Model-Q8_0\.gguf"\],"projector":\[\]}\],"drafts":\[{"files":\["mtp-Good-Q8_0\.gguf"\]}\]}]=])
+# named projectors only pair with their matching model family, never an unrelated model in a shared directory
+set_tests_properties(ssd_query_hub_options_projector_family_reject PROPERTIES PASS_REGULAR_EXPRESSION
+    [=[{"options":\[{"quant":"4B\.i1-Q4_K_M","model":\["Qwen3\.5-4B\.i1-Q4_K_M\.gguf"\],"projector":\[\]},{"quant":"4B-heretic\.i1-Q4_K_M","model":\["Qwen3\.5-4B-heretic\.i1-Q4_K_M\.gguf"\],"projector":\[\]},{"quant":"0\.8B-Q4_K_M","model":\["Qwen3\.5-0\.8B-Q4_K_M\.gguf"\],"projector":\["Qwen3\.5-0\.8B-mmproj-F16\.gguf"\]}\],"drafts":\[\]}]=])
+set_tests_properties(ssd_query_hub_options_projector_family_match PROPERTIES PASS_REGULAR_EXPRESSION
+    [=[{"options":\[{"quant":"Qwen3\.5-4B\.i1-Q4_K_M","model":\["Qwen3\.5-4B\.i1-Q4_K_M\.gguf"\],"projector":\["Qwen3\.5-4B-mmproj-F16\.gguf"\]},{"quant":"gemma-4-E4B_q4_0-it","model":\["gemma-4-E4B_q4_0-it\.gguf"\],"projector":\["gemma-4-E4B-it-mmproj\.gguf"\]},{"quant":"Other-Q4_K_M","model":\["Other-Q4_K_M\.gguf"\],"projector":\[\]}\],"drafts":\[\]}]=])
+set_tests_properties(ssd_query_hub_options_projector_generic_fallback PROPERTIES PASS_REGULAR_EXPRESSION
+    [=[{"options":\[{"quant":"Q4_K_M","model":\["UD-Q4_K_M/Model-UD-Q4_K_M-00001-of-00002\.gguf","UD-Q4_K_M/Model-UD-Q4_K_M-00002-of-00002\.gguf"\],"projector":\["mmproj-F16\.gguf"\]}\],"drafts":\[\]}]=])
+set_tests_properties(ssd_query_hub_options_projector_mmproj_model PROPERTIES PASS_REGULAR_EXPRESSION
+    [=[{"options":\[{"quant":"Q4_K_M","model":\["gemma-3-4b-it-Q4_K_M\.gguf"\],"projector":\["mmproj-model-f16\.gguf"\]}\],"drafts":\[\]}]=])
+set_tests_properties(ssd_query_hub_options_projector_llava_model PROPERTIES PASS_REGULAR_EXPRESSION
+    [=[{"options":\[{"quant":"7b-Q4_K_M","model":\["llava-v1\.5-7b-Q4_K_M\.gguf"\],"projector":\["llava-v1\.5-7b-mmproj-model-f16\.gguf"\]},{"quant":"13b-Q4_K_M","model":\["llava-v1\.5-13b-Q4_K_M\.gguf"\],"projector":\[\]}\],"drafts":\[\]}]=])
+set_tests_properties(ssd_query_hub_options_projector_prefixed_base PROPERTIES PASS_REGULAR_EXPRESSION
+    [=[{"options":\[{"quant":"1B-Instruct-Q8_0","model":\["Llama-3\.2-1B-Instruct-Q8_0\.gguf"\],"projector":\["mmproj-ultravox-v0_5-llama-3_2-1b-f16\.gguf"\]},{"quant":"3B-Instruct-Q8_0","model":\["Llama-3\.2-3B-Instruct-Q8_0\.gguf"\],"projector":\[\]}\],"drafts":\[\]}]=])
+set_tests_properties(ssd_query_hub_options_projector_variant_order_a PROPERTIES PASS_REGULAR_EXPRESSION
+    [=[{"options":\[{"quant":"E4B_q4_0_it","model":\["gemma-4-E4B_q4_0_it\.gguf"\],"projector":\["gemma-4-E4B_q4_0_it-mmproj-F16\.gguf"\]}\],"drafts":\[\]}]=])
+set_tests_properties(ssd_query_hub_options_projector_variant_order_b PROPERTIES PASS_REGULAR_EXPRESSION
+    [=[{"options":\[{"quant":"E4B_q4_0_it","model":\["gemma-4-E4B_q4_0_it\.gguf"\],"projector":\["gemma-4-E4B_q4_0_it-mmproj-F16\.gguf"\]}\],"drafts":\[\]}]=])
 set_tests_properties(ssd_query_version PROPERTIES PASS_REGULAR_EXPRESSION "built with ")
 set_tests_properties(ssd_query_schema ssd_query_schema_underscore ssd_query_model_facts
     ssd_query_hub_plan ssd_query_hub_plan_ambiguous ssd_query_hub_plan_quant_boundary
     ssd_query_hub_plan_rejects_adapter ssd_query_hub_plan_companion_generic
     ssd_query_hub_plan_companion_rejects_adapter ssd_query_hub_options ssd_query_hub_options_quant
     ssd_query_hub_options_single ssd_query_hub_options_none ssd_query_hub_options_tag_syntax
-    ssd_query_hub_options_partial_projector ssd_query_version PROPERTIES
+    ssd_query_hub_options_partial_projector
+    ssd_query_hub_options_projector_family_reject ssd_query_hub_options_projector_family_match
+    ssd_query_hub_options_projector_generic_fallback ssd_query_hub_options_projector_mmproj_model
+    ssd_query_hub_options_projector_llava_model ssd_query_hub_options_projector_prefixed_base
+    ssd_query_hub_options_projector_variant_order_a ssd_query_hub_options_projector_variant_order_b
+    ssd_query_version PROPERTIES
     FAIL_REGULAR_EXPRESSION "attempted to load;unexpected backend")
 # with other arguments, the same options reach the parser, which loads the backends first
 add_test(NAME ssd_query_option_value COMMAND test-ssd-backend-free-query --expect-backend --model --ssd-schema)
@@ -271,7 +309,12 @@ inferssd_ci_test(test-ssd-backend-free-query
     ssd_query_hub_plan_rejects_adapter ssd_query_hub_plan_companion_generic
     ssd_query_hub_plan_companion_rejects_adapter ssd_query_hub_options ssd_query_hub_options_quant
     ssd_query_hub_options_single ssd_query_hub_options_none ssd_query_hub_options_tag_syntax
-    ssd_query_hub_options_partial_projector ssd_query_version
+    ssd_query_hub_options_partial_projector
+    ssd_query_hub_options_projector_family_reject ssd_query_hub_options_projector_family_match
+    ssd_query_hub_options_projector_generic_fallback ssd_query_hub_options_projector_mmproj_model
+    ssd_query_hub_options_projector_llava_model ssd_query_hub_options_projector_prefixed_base
+    ssd_query_hub_options_projector_variant_order_a ssd_query_hub_options_projector_variant_order_b
+    ssd_query_version
     ssd_query_option_value ssd_query_mixed_args ssd_query_facts_mixed)
 
 add_executable(test-moe-common-dynamic-tier ssd/test-moe-common-dynamic-tier.cpp)
