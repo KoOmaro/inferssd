@@ -197,7 +197,11 @@ def test_port_busy_propagates_non_eaddrinuse_primary_bind_errors(monkeypatch, pl
 )
 def test_windows_port_busy_queries_active_tcp_listeners(monkeypatch, bind_address, listeners, busy):
     monkeypatch.setattr(core.sys, "platform", "win32")
-    fake_win32 = types.SimpleNamespace(tcp_listeners=lambda: listeners)
+    fake_win32 = types.SimpleNamespace(
+        tcp_listeners=lambda: listeners,
+        tcp6_listeners=lambda: [],
+        port_bind_blocked=lambda _address, _port: False,
+    )
     monkeypatch.setitem(sys.modules, "inferssd.platform.windows.win32", fake_win32)
     monkeypatch.setitem(
         sys.modules,
@@ -205,6 +209,152 @@ def test_windows_port_busy_queries_active_tcp_listeners(monkeypatch, bind_addres
         types.SimpleNamespace(win32=fake_win32),
     )
     assert core.NativeEffects("127.0.0.1", bind_address=bind_address).port_busy(8080) is busy
+
+
+@pytest.mark.parametrize(
+    "bind_address,listeners6,bind_blocked,busy",
+    [
+        ("127.0.0.1", [], False, False),
+        ("127.0.0.1", [("::", 8080, 200)], False, False),
+        ("127.0.0.1", [("::1", 8080, 201)], False, False),
+        ("127.0.0.1", [("::ffff:127.0.0.1", 8080, 202)], False, True),
+        ("127.0.0.1", [("::ffff:0.0.0.0", 8080, 202)], False, True),
+        ("127.0.0.1", [("::ffff:127.0.0.2", 8080, 202)], False, False),
+        ("127.0.0.1", [("fe80::1", 8080, 203)], False, False),
+        ("0.0.0.0", [("::", 8080, 204)], False, False),
+        ("0.0.0.0", [("::ffff:127.0.0.2", 8080, 204)], False, True),
+        ("0.0.0.0", [("fe80::1", 8080, 205)], False, False),
+        ("127.0.0.1", [], True, True),
+        ("0.0.0.0", [], True, True),
+    ],
+)
+def test_windows_port_busy_distinguishes_ipv6_only_mapped_and_excluded_ports(
+    monkeypatch, bind_address, listeners6, bind_blocked, busy
+):
+    from inferssd.platform.windows import win32
+
+    monkeypatch.setattr(core.sys, "platform", "win32")
+    monkeypatch.setattr(win32, "tcp_listeners", lambda: [])
+    monkeypatch.setattr(win32, "tcp6_listeners", lambda: listeners6)
+    outcomes = {bind_address: errno.EACCES} if bind_blocked else {}
+    bound, sockets = _fake_bind_factory(monkeypatch, outcomes)
+    assert core.NativeEffects("127.0.0.1", bind_address=bind_address).port_busy(8080) is busy
+    expected = [] if busy and not bind_blocked else [(bind_address, 8080)]
+    if bind_address == "0.0.0.0" and not busy:
+        expected.append(("127.0.0.1", 8080))
+    assert bound == expected
+    assert all(item.closed for item in sockets)
+
+
+def test_windows_port_busy_live_ipv6_only_leaves_ipv4_free(monkeypatch):
+    from inferssd.platform.windows import win32
+
+    if not getattr(socket, "has_ipv6", False):
+        pytest.skip("IPv6 not available")
+
+    for listen_addr in ("::1", "::"):
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as srv6:
+            srv6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            try:
+                srv6.bind((listen_addr, 0))
+            except OSError:
+                pytest.skip(f"cannot bind {listen_addr} with IPV6_V6ONLY=1")
+            srv6.listen(1)
+            port = srv6.getsockname()[1]
+
+            monkeypatch.setattr(core.sys, "platform", "win32")
+            fake_win32 = types.SimpleNamespace(
+                tcp_listeners=lambda: [],
+                tcp6_listeners=lambda addr=listen_addr, p=port: [(addr, p, 101)],
+                port_bind_blocked=win32.port_bind_blocked,
+            )
+            monkeypatch.setitem(sys.modules, "inferssd.platform.windows.win32", fake_win32)
+            monkeypatch.setitem(
+                sys.modules,
+                "inferssd.platform.windows",
+                types.SimpleNamespace(win32=fake_win32),
+            )
+
+            for bind_addr in ("127.0.0.1", "0.0.0.0"):
+                assert (
+                    core.NativeEffects("127.0.0.1", bind_address=bind_addr).port_busy(port) is False
+                )
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv4:
+                srv4.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                srv4.bind(("127.0.0.1", port))
+                srv4.listen(1)
+
+
+def test_windows_port_bind_blocked_handles_excluded_range_and_in_use(monkeypatch):
+    from inferssd.platform.windows import win32
+
+    _fake_bind_factory(monkeypatch, {"127.0.0.1": errno.EACCES})
+    assert win32.port_bind_blocked("127.0.0.1", 8080) is True
+
+    _fake_bind_factory(monkeypatch, {"127.0.0.1": errno.EADDRINUSE})
+    assert win32.port_bind_blocked("127.0.0.1", 8080) is True
+
+    _fake_bind_factory(monkeypatch, {"0.0.0.0": None, "127.0.0.1": errno.EACCES})
+    assert win32.port_bind_blocked("0.0.0.0", 8080) is True
+
+    _fake_bind_factory(monkeypatch, {"0.0.0.0": None, "127.0.0.1": None})
+    assert win32.port_bind_blocked("0.0.0.0", 8080) is False
+
+    _fake_bind_factory(monkeypatch, {"127.0.0.1": errno.EADDRNOTAVAIL})
+    with pytest.raises(OSError) as raised:
+        win32.port_bind_blocked("127.0.0.1", 8080)
+    assert raised.value.errno == errno.EADDRNOTAVAIL
+
+
+def test_windows_tcp6_listeners_decodes_table_and_handles_no_ipv6(monkeypatch):
+    import struct
+
+    from inferssd.platform.windows import win32
+
+    row1 = struct.pack(
+        "<16sII16sIIII",
+        socket.inet_pton(socket.AF_INET6, "::"),
+        0,
+        socket.htons(8080),
+        b"\x00" * 16,
+        0,
+        0,
+        2,
+        4321,
+    )
+    row2 = struct.pack(
+        "<16sII16sIIII",
+        socket.inet_pton(socket.AF_INET6, "::1"),
+        0,
+        socket.htons(9090),
+        b"\x00" * 16,
+        0,
+        0,
+        2,
+        5678,
+    )
+    payload = struct.pack("<I", 2) + row1 + row2
+
+    class _FakeIphlpapi:
+        def __init__(self, mode: str) -> None:
+            self.mode = mode
+
+        def GetExtendedTcpTable(self, buf, size_ptr, _order, af, table_class, _reserved):
+            assert af == 23 and table_class == 3
+            if self.mode == "unsupported":
+                return 50
+            size_obj = size_ptr._obj
+            if size_obj.value < len(payload):
+                size_obj.value = len(payload)
+                return 122
+            buf.raw = payload + b"\x00" * (len(buf) - len(payload))
+            return 0
+
+    monkeypatch.setattr(win32, "_dll", lambda name: _FakeIphlpapi("ok"))
+    assert win32.tcp6_listeners() == [("::", 8080, 4321), ("::1", 9090, 5678)]
+
+    monkeypatch.setattr(win32, "_dll", lambda name: _FakeIphlpapi("unsupported"))
+    assert win32.tcp6_listeners() == []
 
 
 def test_port_busy_live_loopback_listener_and_time_wait():

@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from inferssd.engine.core import NativeEffects
 from inferssd.machine.identity import NativeHost, drive_info, live_identity
 from inferssd.platform.policy import lock_held
 
@@ -113,6 +114,60 @@ def test_this_process_owns_its_listener():
         listener.listen(1)
         port = listener.getsockname()[1]
         assert ("127.0.0.1", port, os.getpid()) in win32.tcp_listeners()
+
+
+def test_exclusive_bind_is_busy_before_listen():
+    with socket.socket() as holder:
+        holder.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        holder.bind(("127.0.0.1", 0))
+        port = holder.getsockname()[1]
+        assert ("127.0.0.1", port, os.getpid()) not in win32.tcp_listeners()
+        assert NativeEffects("127.0.0.1").port_busy(port)
+        assert NativeEffects("127.0.0.1", bind_address="0.0.0.0").port_busy(port)
+
+
+@pytest.mark.skipif(not socket.has_ipv6, reason="needs IPv6")
+def test_ipv6_only_wildcard_and_unrelated_ipv4_listener_leave_loopback_free():
+    with socket.socket(socket.AF_INET6) as ipv6, socket.socket() as ipv4:
+        ipv6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        ipv6.bind(("::", 0))
+        ipv6.listen(1)
+        port = ipv6.getsockname()[1]
+        ipv4.bind(("127.0.0.2", port))
+        ipv4.listen(1)
+        assert ("::", port, os.getpid()) in win32.tcp6_listeners()
+        assert not NativeEffects("127.0.0.1").port_busy(port)
+        assert NativeEffects("0.0.0.0").port_busy(port)
+
+
+@pytest.mark.skipif(not socket.has_ipv6, reason="needs IPv6")
+@pytest.mark.parametrize(
+    "listen_addr,v6only,expected_busy",
+    [
+        ("::1", 1, False),
+        ("::", 1, False),
+        ("::", 0, True),
+    ],
+)
+def test_ipv6_only_and_dual_stack_listeners_with_native_tables(listen_addr, v6only, expected_busy):
+    with socket.socket(socket.AF_INET6) as ipv6:
+        ipv6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, v6only)
+        ipv6.bind((listen_addr, 0))
+        ipv6.listen(1)
+        port = ipv6.getsockname()[1]
+        pid = os.getpid()
+        assert (listen_addr, port, pid) in win32.tcp6_listeners()
+        if v6only == 0:
+            assert ("0.0.0.0", port, pid) in win32.tcp_listeners()
+        else:
+            assert all(row_port != port for _, row_port, _ in win32.tcp_listeners())
+        assert NativeEffects("127.0.0.1", bind_address="127.0.0.1").port_busy(port) is expected_busy
+        assert NativeEffects("127.0.0.1", bind_address="0.0.0.0").port_busy(port) is expected_busy
+        if not expected_busy:
+            with socket.socket() as ipv4:
+                ipv4.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                ipv4.bind(("127.0.0.1", port))
+                ipv4.listen(1)
 
 
 def test_system_memory_and_paging_file_counters():
