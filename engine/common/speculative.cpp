@@ -681,13 +681,77 @@ struct common_speculative_state_dflash : public common_speculative_state {
     int32_t selector_top_k;
     bool dspark;
     bool dspark_has_confidence;
+    bool use_device_taps = false;
     int32_t first_draft;
     llama_batch inject = {};
     llama_pos * inject_pos_orig = nullptr;
     std::vector<llama_pos> inject_pos_buf;
+    llama_batch inject_dev = {};
     llama_batch noise = {};
     common_sampler_ptr sampler;
     size_t n_ingest_tokens = 0;
+
+    void ensure_host_inject_batch() {
+        if (inject.embd != nullptr) {
+            return;
+        }
+        inject = llama_batch_init(capacity, hidden * (int32_t) taps.size(), 1);
+        if (n_pos_per_embd_dft > 1) {
+            // M-RoPE embedding batches index batch.pos[j * batch.n_tokens + i] for j in [0, n_pos_per_embd_dft).
+            inject_pos_orig = inject.pos;
+            inject_pos_buf.resize((size_t) capacity * (size_t) n_pos_per_embd_dft, 0);
+            inject.pos = inject_pos_buf.data();
+        }
+    }
+
+    // Attempt same-device GPU tap ingestion for a single-sequence, identity-indexed 1D token batch.
+    // Explicit M-RoPE embedding batches (!batch.token && batch.embd) keep 4D spatial coordinates on
+    // the host inject path. Sets ingested=true on success; returns false only on a hard decode error.
+    bool try_ingest_device_taps(
+            const llama_batch          & batch,
+            const std::vector<int32_t> & rows,
+            llama_seq_id                 sid,
+            llama_pos                    fallback_first_pos,
+            bool                       & ingested) {
+        ingested = false;
+        const bool can_use_1d_pos = (n_pos_per_embd_dft == 1) || (batch.token != nullptr);
+        if (!use_device_taps || !can_use_1d_pos ||
+                (int32_t) rows.size() != batch.n_tokens || batch.n_tokens > capacity) {
+            return true;
+        }
+        if (batch.pos == nullptr && fallback_first_pos < 0) {
+            return true;
+        }
+        for (int32_t i = 0; i < batch.n_tokens; ++i) {
+            if (rows[(size_t) i] != i) {
+                return true;
+            }
+        }
+
+        auto * ctx = draft_context.get();
+        inject_dev.n_tokens = batch.n_tokens;
+        for (int32_t i = 0; i < batch.n_tokens; ++i) {
+            inject_dev.token[i] = 0;
+            inject_dev.pos[i] = batch.pos ? batch.pos[i] : (fallback_first_pos + (llama_pos) i);
+            inject_dev.n_seq_id[i] = 1;
+            inject_dev.seq_id[i][0] = sid;
+            inject_dev.logits[i] = 0;
+        }
+        const bool track_reuse = common_speculative_graph_reuse_enabled();
+        const int32_t n_reused_before = track_reuse ? llama_perf_context(ctx).n_reused : 0;
+        const uint64_t captures_before = track_reuse ? llama_ssd_backend_graph_captures(ctx) : 0;
+        const int32_t rc = llama_decode_dflash_device_taps(ctx, target, inject_dev, taps.data(), taps.size());
+        if (rc == 0) {
+            if (track_reuse && (llama_perf_context(ctx).n_reused == n_reused_before ||
+                    llama_ssd_backend_graph_captures(ctx) != captures_before)) {
+                last_process_graph_rebuilt = true;
+            }
+            n_ingest_tokens += (size_t) batch.n_tokens;
+            ingested = true;
+            return true;
+        }
+        return rc == -100;
+    }
 
     common_speculative_state_dflash(
             llama_context * target,
@@ -765,13 +829,6 @@ struct common_speculative_state_dflash : public common_speculative_state {
                 std::strcmp(causal, "true") == 0;
         llama_set_causal_attn(draft, causal_block);
 
-        inject = llama_batch_init(capacity, hidden * (int32_t) taps.size(), 1);
-        if (n_pos_per_embd_dft > 1) {
-            // M-RoPE embedding batches index batch.pos[j * batch.n_tokens + i] for j in [0, n_pos_per_embd_dft).
-            inject_pos_orig = inject.pos;
-            inject_pos_buf.resize((size_t) capacity * (size_t) n_pos_per_embd_dft, 0);
-            inject.pos = inject_pos_buf.data();
-        }
         const int32_t max_noise_seqs = std::max<int32_t>(1, (int32_t) llama_n_seq_max(draft));
         const int32_t noise_cap = std::max<int32_t>(capacity, (block_limit + first_draft) * max_noise_seqs);
         noise = llama_batch_init(noise_cap, 0, 1);
@@ -780,8 +837,17 @@ struct common_speculative_state_dflash : public common_speculative_state {
             llama_set_embeddings_layer_inp(target, layer, true);
         }
 
-        // Pre-reserve the draft context once after all draft-side flags (causal_attn, nextn)
-        // are set so the first prompt avoids a cold load-deferred sched_reserve().
+        use_device_taps = llama_dflash_can_use_device_taps(draft, target);
+        if (use_device_taps) {
+            llama_set_embeddings_layer_inp_lazy(target, true);
+            llama_set_dflash_device_taps(draft, true);
+            inject_dev = llama_batch_init(capacity, 0, 1);
+        } else {
+            ensure_host_inject_batch();
+        }
+
+        // Pre-reserve the draft context once after all draft-side flags (causal_attn, nextn,
+        // device taps) are set so the first prompt avoids a cold load-deferred sched_reserve().
         llama_prepare_speculative(draft, 0);
     }
 
@@ -789,7 +855,12 @@ struct common_speculative_state_dflash : public common_speculative_state {
         if (inject_pos_orig) {
             inject.pos = inject_pos_orig;
         }
-        llama_batch_free(inject);
+        if (inject.embd || inject.token || inject.pos) {
+            llama_batch_free(inject);
+        }
+        if (inject_dev.token || inject_dev.pos) {
+            llama_batch_free(inject_dev);
+        }
         llama_batch_free(noise);
     }
 
@@ -875,6 +946,24 @@ struct common_speculative_state_dflash : public common_speculative_state {
             return true;
         }
 
+        bool single_seq = !row_seqs.empty();
+        const llama_seq_id first_sid = single_seq ? row_seqs.front() : 0;
+        for (size_t i = 1; i < row_seqs.size() && single_seq; ++i) {
+            if (row_seqs[i] != first_sid) {
+                single_seq = false;
+            }
+        }
+        if (single_seq && batch.pos != nullptr) {
+            bool ingested = false;
+            if (!try_ingest_device_taps(batch, rows, first_sid, -1, ingested)) {
+                return false;
+            }
+            if (ingested) {
+                return true;
+            }
+        }
+
+        ensure_host_inject_batch();
         llama_synchronize(target);
         std::vector<const float *> layers;
         layers.reserve(taps.size());
@@ -1141,6 +1230,17 @@ struct common_speculative_state_dflash : public common_speculative_state {
             return false;
         }
 
+        {
+            bool ingested = false;
+            if (!try_ingest_device_taps(batch, rows, 0, first_pos, ingested)) {
+                return false;
+            }
+            if (ingested) {
+                return true;
+            }
+        }
+
+        ensure_host_inject_batch();
         llama_synchronize(target);
         std::vector<const float *> layers;
         layers.reserve(taps.size());
