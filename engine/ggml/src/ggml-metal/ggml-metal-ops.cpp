@@ -122,8 +122,14 @@ struct ggml_metal_op {
     int debug_graph;
     int debug_fusion;
 
-    // Cached compact active-expert map across consecutive MUL_MAT_ID ops sharing the same ids tensor
-    bool                 mmid_cache_valid   = false;
+    enum mmid_cache_mode {
+        MMID_CACHE_NONE    = 0,
+        MMID_CACHE_GROUPED = 1, // compact active-expert layout from kernel_mul_mv_id_map
+        MMID_CACHE_MM      = 2, // per-expert layout from kernel_mul_mm_id_map0
+    };
+
+    // Cached expert map across consecutive MUL_MAT_ID ops sharing the same ids tensor
+    mmid_cache_mode      mmid_cache_mode_   = MMID_CACHE_NONE;
     ggml_metal_buffer_id mmid_cache_src2    = { nullptr, 0 };
     ggml_metal_buffer_id mmid_cache_tpe     = { nullptr, 0 };
     ggml_metal_buffer_id mmid_cache_ids     = { nullptr, 0 };
@@ -133,22 +139,29 @@ struct ggml_metal_op {
     uint64_t             mmid_cache_nb21    = 0;
     uint64_t             mmid_cache_src2_pb = 0, mmid_cache_src2_p0 = 0, mmid_cache_src2_p1 = 0;
     uint64_t             mmid_cache_buf_pb  = 0, mmid_cache_buf_p0  = 0, mmid_cache_buf_p1  = 0;
+    bool                 mmid_skip_tail_dst_range = false;
 
-    void invalidate_mmid_cache_if_overlaps(const ggml_tensor * written) {
-        if (!mmid_cache_valid || !written) {
+    void invalidate_mmid_cache_if_overlaps(const ggml_tensor * written, bool data_only = false) {
+        if (mmid_cache_mode_ == MMID_CACHE_NONE || !written) {
             return;
         }
-        const ggml_tensor * base = written->view_src ? written->view_src : written;
+        const ggml_tensor * base = written;
+        while (base->view_src) {
+            base = base->view_src;
+        }
         if (!base->buffer) {
-            mmid_cache_valid = false;
+            mmid_cache_mode_ = MMID_CACHE_NONE;
             return;
         }
         const uint64_t pb = (uint64_t) base->buffer;
-        const uint64_t p0 = (uint64_t) base->data;
-        const uint64_t p1 = p0 + ggml_backend_buft_get_alloc_size(base->buffer->buft, base);
+        const bool use_data_only = data_only && written->view_src == nullptr;
+        const uint64_t p0 = use_data_only ? (uint64_t) written->data : (uint64_t) base->data;
+        const uint64_t p1 = use_data_only
+            ? p0 + ggml_nbytes(written)
+            : (uint64_t) base->data + ggml_backend_buft_get_alloc_size(base->buffer->buft, base);
         if ((pb == mmid_cache_src2_pb && p0 < mmid_cache_src2_p1 && mmid_cache_src2_p0 < p1) ||
             (pb == mmid_cache_buf_pb  && p0 < mmid_cache_buf_p1  && mmid_cache_buf_p0  < p1)) {
-            mmid_cache_valid = false;
+            mmid_cache_mode_ = MMID_CACHE_NONE;
         }
     }
 
@@ -317,6 +330,47 @@ static bool ggml_metal_op_concurrency_add_dst(ggml_metal_op_t ctx, const ggml_te
     }
 
     return ggml_mem_ranges_add(ctx->mem_ranges, base);
+}
+
+static bool ggml_metal_op_concurrency_check_dst_data_only(ggml_metal_op_t ctx, const ggml_tensor * t) {
+    if (!ctx->mem_ranges || !t) {
+        return true;
+    }
+
+    const ggml_tensor * base = ggml_metal_base_tensor(t);
+    if (base->buffer && !t->view_src) {
+        ggml_tensor dst_only = *base;
+        dst_only.op = GGML_OP_NONE;
+        for (int i = 0; i < GGML_MAX_SRC; ++i) {
+            dst_only.src[i] = nullptr;
+        }
+        return ggml_mem_ranges_check(ctx->mem_ranges, &dst_only);
+    }
+
+    return ggml_metal_op_concurrency_check_dst(ctx, t);
+}
+
+static bool ggml_metal_op_concurrency_add_data_only(ggml_metal_op_t ctx, const ggml_tensor * t) {
+    if (!ctx->mem_ranges || !t) {
+        return true;
+    }
+
+    const ggml_tensor * base = ggml_metal_base_tensor(t);
+    if (base->buffer && !t->view_src) {
+        for (int i = 0; i < GGML_MAX_SRC; ++i) {
+            if (t->src[i] && !ggml_metal_op_concurrency_add_src(ctx, t->src[i])) {
+                return false;
+            }
+        }
+        ggml_tensor dst_only = *base;
+        dst_only.op = GGML_OP_NONE;
+        for (int i = 0; i < GGML_MAX_SRC; ++i) {
+            dst_only.src[i] = nullptr;
+        }
+        return ggml_mem_ranges_add(ctx->mem_ranges, &dst_only);
+    }
+
+    return ggml_metal_op_concurrency_add(ctx, t);
 }
 
 static bool ggml_metal_op_concurrency_check_srcs(ggml_metal_op_t ctx, const ggml_tensor * node) {
@@ -551,6 +605,7 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
     int n_fuse = 1;
 
     ctx->reset_fused_extra_dsts();
+    ctx->mmid_skip_tail_dst_range = false;
 
     // check if the current node can run concurrently with other nodes before it
     // the condition is that:
@@ -869,11 +924,20 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
             if (nd->op == GGML_OP_GATED_DELTA_NET && nd->src[6]) {
                 ctx->invalidate_mmid_cache_if_overlaps(nd->src[6]);
             }
+            if (nd->op == GGML_OP_OPT_STEP_ADAMW || nd->op == GGML_OP_OPT_STEP_SGD) {
+                ctx->mmid_cache_mode_ = ggml_metal_op::MMID_CACHE_NONE;
+            }
         }
-        if (!ggml_metal_op_concurrency_add(ctx, nd)) {
+        const bool skip_tail = ctx->mmid_skip_tail_dst_range;
+        ctx->mmid_skip_tail_dst_range = false;
+        const bool added = skip_tail
+            ? ggml_metal_op_concurrency_add_data_only(ctx, nd)
+            : ggml_metal_op_concurrency_add(ctx, nd);
+        if (!added) {
             ggml_metal_op_concurrency_reset(ctx);
         }
     } else {
+        ctx->mmid_skip_tail_dst_range = false;
         ggml_metal_op_concurrency_add_fused(ctx, idx, n_fuse);
     }
 
@@ -3199,12 +3263,12 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
         }
     }
 
-    // Obtain (bid_tpe, bid_ids) for small-batch grouped kernels (2 <= ne21 < 32), reusing the
-    // cached compact expert map across consecutive MUL_MAT_ID ops sharing the same ids tensor
-    // or building it in op's extra scratch tail if actual_dst does not overlap that tail.
-    auto get_or_build_grouped_map = [&](const ggml_tensor * actual_dst, ggml_metal_buffer_id & out_tpe, ggml_metal_buffer_id & out_ids) -> bool {
+    // Both layouts share the cache key, scratch lifetime and read hazards. A fused
+    // destination must also leave room for the map in the original op's tail.
+    auto get_or_build_map = [&](ggml_metal_op::mmid_cache_mode mode, const ggml_tensor * actual_dst,
+                                ggml_metal_buffer_id & out_tpe, ggml_metal_buffer_id & out_ids) -> bool {
         const bool cache_hit =
-            ctx->mmid_cache_valid &&
+            ctx->mmid_cache_mode_ == mode &&
             ctx->mmid_cache_src2.metal == bid_src2.metal &&
             ctx->mmid_cache_src2.offs  == bid_src2.offs &&
             ctx->mmid_cache_ne02       == ne02 &&
@@ -3232,9 +3296,9 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
             return true;
         }
 
-        const ggml_tensor * op_base = op->view_src ? op->view_src : op;
+        const ggml_tensor * op_base = ggml_metal_base_tensor(op);
         if (actual_dst != op && op_base->buffer) {
-            const ggml_tensor * dst_base = actual_dst->view_src ? actual_dst->view_src : actual_dst;
+            const ggml_tensor * dst_base = ggml_metal_base_tensor(actual_dst);
             if (dst_base->buffer == op_base->buffer) {
                 const uint64_t tail_p0 = (uint64_t) op_base->data + ggml_nbytes(op);
                 const uint64_t tail_p1 = (uint64_t) op_base->data + ggml_backend_buft_get_alloc_size(op_base->buffer->buft, op_base);
@@ -3246,11 +3310,11 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
             }
         }
 
-        if (actual_dst != op && !ggml_metal_op_concurrency_check_dst(ctx, op)) {
+        if (!ggml_metal_op_concurrency_check_dst(ctx, op)) {
             ggml_metal_op_concurrency_reset(ctx);
         }
 
-        ctx->mmid_cache_valid = false;
+        ctx->mmid_cache_mode_ = ggml_metal_op::MMID_CACHE_NONE;
 
         out_tpe = bid_dst;
         out_tpe.offs += ggml_nbytes(op);
@@ -3270,23 +3334,32 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
                 nb21,
             };
 
-            ggml_metal_encoder_set_pipeline(enc, map_pipeline);
+            auto pipeline = map_pipeline;
+            int n_threads = ne02_pad;
+            if (mode == ggml_metal_op::MMID_CACHE_MM) {
+                pipeline = ggml_metal_library_get_pipeline_mul_mm_id_map0(lib, ne02, ne20);
+                n_threads = ne02;
+                GGML_ASSERT(ne02 <= ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
+                GGML_ASSERT(pipeline.smem <= props_dev->max_theadgroup_memory_size);
+            }
+
+            ggml_metal_encoder_set_pipeline(enc, pipeline);
             ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
             ggml_metal_encoder_set_buffer  (enc, bid_src2, 1);
             ggml_metal_encoder_set_buffer  (enc, out_tpe,  2);
             ggml_metal_encoder_set_buffer  (enc, out_ids,  3);
 
-            ggml_metal_encoder_set_threadgroup_memory_size(enc, map_pipeline.smem, 0);
+            ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
 
-            ggml_metal_encoder_dispatch_threadgroups(enc, 1, 1, 1, ne02_pad, 1, 1);
+            ggml_metal_encoder_dispatch_threadgroups(enc, 1, 1, 1, n_threads, 1, 1);
         }
 
         ggml_metal_op_concurrency_reset(ctx);
 
         // Record cache entry + memory ranges for safe invalidation
-        const ggml_tensor * s2_base = op->src[2]->view_src ? op->src[2]->view_src : op->src[2];
-        if (s2_base->buffer && op_base->buffer) {
-            ctx->mmid_cache_valid   = true;
+        const ggml_tensor * s2_base = ggml_metal_base_tensor(op->src[2]);
+        if (!op->view_src && s2_base->buffer && op_base->buffer) {
+            ctx->mmid_cache_mode_   = mode;
             ctx->mmid_cache_src2    = bid_src2;
             ctx->mmid_cache_tpe     = out_tpe;
             ctx->mmid_cache_ids     = out_ids;
@@ -3376,7 +3449,7 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
                         ctx->invalidate_mmid_cache_if_overlaps(gm.glu);
 
                         ggml_metal_buffer_id bid_tpe, bid_ids;
-                        if (get_or_build_grouped_map(gm.glu, bid_tpe, bid_ids)) {
+                        if (get_or_build_map(ggml_metal_op::MMID_CACHE_GROUPED, gm.glu, bid_tpe, bid_ids)) {
                             if (ctx->debug_fusion > 1) {
                                 GGML_LOG_DEBUG("%s: fuse: MUL_MAT_ID_GROUPED_GLU (n_ops=%d, merged=%d, glu=%d, type=%s, ne21=%d)\n",
                                         __func__, gm.n_non_empty, gm.is_merged ? 1 : 0, gm.glu_op, ggml_type_name(op->src[0]->type), ne21);
@@ -3468,7 +3541,7 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
                 ctx->invalidate_mmid_cache_if_overlaps(mm.mul);
 
                 ggml_metal_buffer_id bid_tpe, bid_ids;
-                if (get_or_build_grouped_map(mm.mul, bid_tpe, bid_ids)) {
+                if (get_or_build_map(ggml_metal_op::MMID_CACHE_GROUPED, mm.mul, bid_tpe, bid_ids)) {
                     if (ctx->debug_fusion > 1) {
                         GGML_LOG_DEBUG("%s: fuse: MUL_MAT_ID_GROUPED_MUL (type=%s, ne21=%d)\n",
                                 __func__, ggml_type_name(op->src[0]->type), ne21);
@@ -3514,15 +3587,15 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
     }
 
     if (ggml_metal_op_may_fuse(ctx, op)) {
-        if (!ggml_metal_op_concurrency_check_dst(ctx, op)) {
+        if (!ggml_metal_op_concurrency_check_dst_data_only(ctx, op)) {
             ggml_metal_op_concurrency_reset(ctx);
         }
     }
 
-    // Invalidate any cached compact expert map if this MUL_MAT_ID's destination (including
-    // its extra tpe/ids scratch region) overlaps the cached ids or map buffers — regardless
-    // of which unfused MUL_MAT_ID kernel branch (mul_mm_id, grouped, n1, or fallback mul_mv_id) runs.
-    ctx->invalidate_mmid_cache_if_overlaps(op);
+    // Invalidate any cached expert map if this MUL_MAT_ID's output data overlaps the cached
+    // ids or map buffers. If a branch writes op's own scratch tail (cache miss), that path
+    // checks full dst concurrency and invalidates the cache before dispatching the map kernel.
+    ctx->invalidate_mmid_cache_if_overlaps(op, /*data_only=*/true);
 
     if (props_dev->has_simdgroup_mm && ne00 >= 64 && ne21 >= ne21_mm_id_min) {
         // some Metal matrix data types require aligned pointers
@@ -3534,46 +3607,15 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
         //    default: break;
         //}
 
-        // extra buffers for intermediate id mapping
-        ggml_metal_buffer_id bid_tpe = bid_dst;
-        bid_tpe.offs += ggml_nbytes(op);
+        ggml_metal_buffer_id bid_tpe;
+        ggml_metal_buffer_id bid_ids;
 
-        ggml_metal_buffer_id bid_ids = bid_tpe;
-        bid_ids.offs += ggml_metal_op_mul_mat_id_extra_tpe(op);
+        get_or_build_map(ggml_metal_op::MMID_CACHE_MM, op, bid_tpe, bid_ids);
 
-        {
-            ggml_metal_kargs_mul_mm_id_map0 args = {
-                ne02,
-                ne10,
-                ne11, // n_expert_used (bcast)
-                nb11,
-                nb12,
-                ne21, // n_tokens
-                ne20, // n_expert_used
-                nb21,
-            };
-
-            auto pipeline = ggml_metal_library_get_pipeline_mul_mm_id_map0(lib, ne02, ne20);
-
-            const size_t smem = pipeline.smem;
-
-            GGML_ASSERT(ne02 <= ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
-
-            GGML_ASSERT(smem <= props_dev->max_theadgroup_memory_size);
-
-            ggml_metal_encoder_set_pipeline(enc, pipeline);
-            ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
-            ggml_metal_encoder_set_buffer  (enc, bid_src2, 1);
-            ggml_metal_encoder_set_buffer  (enc, bid_tpe,  2);
-            ggml_metal_encoder_set_buffer  (enc, bid_ids,  3);
-
-            ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
-
-            ggml_metal_encoder_dispatch_threadgroups(enc, 1, 1, 1, ne02, 1, 1);
-        }
-
-        // this barrier is always needed because the next kernel has to wait for the id maps to be computed
-        ggml_metal_op_concurrency_reset(ctx);
+        // kernel_mul_mm_id writes only [op->data, op->data + ggml_nbytes(op)); excluding the
+        // extra scratch tail from the DST range lets a following cache-hitting MUL_MAT_ID
+        // (e.g., up after gate) read the cached tail concurrently without a phantom barrier.
+        ctx->mmid_skip_tail_dst_range = true;
 
         {
             auto pipeline = ggml_metal_library_get_pipeline_mul_mm_id(lib, op);
@@ -3616,7 +3658,8 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
 
         ggml_metal_buffer_id bid_tpe;
         ggml_metal_buffer_id bid_ids;
-        get_or_build_grouped_map(op, bid_tpe, bid_ids);
+        get_or_build_map(ggml_metal_op::MMID_CACHE_GROUPED, op, bid_tpe, bid_ids);
+        ctx->mmid_skip_tail_dst_range = true;
 
         {
             const int nr0 = (ne01 <= 1024) ? 2 : 4;
