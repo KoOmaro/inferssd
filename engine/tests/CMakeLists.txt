@@ -2028,6 +2028,10 @@ endif()
 if (GGML_VULKAN)
     add_executable(test-vulkan-graph-order test-vulkan-graph-order.cpp)
     target_link_libraries(test-vulkan-graph-order PRIVATE ggml)
+
+    # Run bin/test-vulkan-fattn-gqa on an owned Vulkan GPU to check grouped Q strides and row ranges.
+    add_executable(test-vulkan-fattn-gqa test-vulkan-fattn-gqa.cpp)
+    target_link_libraries(test-vulkan-fattn-gqa PRIVATE ggml)
 endif()
 
 # The legacy fixtures keep their Linux scope: they model Linux CUDA provider
