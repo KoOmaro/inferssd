@@ -1969,6 +1969,12 @@ if (GGML_CUDA OR GGML_HIP)
     llama_build(test-cuda-fattn-sparse-gather.cpp)
 endif()
 
+# Run explicitly on an owned CUDA (Turing or newer) or RDNA4 HIP GPU, outside CTest.
+#   cmake --build <build-dir> --target test-cuda-fattn-512-support && <build-dir>/bin/test-cuda-fattn-512-support
+if ((GGML_CUDA OR GGML_HIP) AND TARGET ggml-cpu)
+    llama_build(test-cuda-fattn-512-support.cpp)
+endif()
+
 llama_build(export-graph-ops.cpp)
 target_include_directories(export-graph-ops PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
 if (TARGET gguf-model-data)
