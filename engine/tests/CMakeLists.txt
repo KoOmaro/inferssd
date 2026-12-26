@@ -323,7 +323,6 @@ add_test(NAME moe_common_dynamic_tier COMMAND test-moe-common-dynamic-tier)
 set_property(TEST moe_common_dynamic_tier PROPERTY LABELS main)
 inferssd_ci_test(test-moe-common-dynamic-tier moe_common_dynamic_tier)
 
-
 add_executable(test-ssd-model-adapter ssd/test-model-adapter.cpp ../src/ssd/model-adapter.cpp)
 target_compile_features(test-ssd-model-adapter PRIVATE cxx_std_17)
 target_include_directories(test-ssd-model-adapter PRIVATE ../src ../include)
@@ -1962,6 +1961,12 @@ inferssd_ci_test(test-mmq-moe-fast test-mmq-moe-fast)
 if (GGML_HIP AND TARGET ggml-cpu)
     llama_build(test-hip-nvfp4-scales.cpp)
     target_include_directories(test-hip-nvfp4-scales PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+endif()
+
+# Run explicitly on an owned CUDA or HIP GPU, outside CTest.
+#   cmake --build <build-dir> --target test-cuda-fattn-sparse-gather && <build-dir>/bin/test-cuda-fattn-sparse-gather
+if (GGML_CUDA OR GGML_HIP)
+    llama_build(test-cuda-fattn-sparse-gather.cpp)
 endif()
 
 llama_build(export-graph-ops.cpp)
