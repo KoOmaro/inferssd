@@ -1869,6 +1869,10 @@ MUL_MAT_ID(type_a=iq1_s,type_b=f32,n_mats=4,n_used=2,b=0,m=512,n=1,k=256),\
 MUL_MAT_ID(type_a=iq1_m,type_b=f32,n_mats=4,n_used=2,b=0,m=512,n=1,k=256),\
 MUL_MAT_ID(type_a=q2_K,type_b=f32,n_mats=4,n_used=2,b=0,m=512,n=1,k=256),\
 MUL_MAT_ID(type_a=q3_K,type_b=f32,n_mats=4,n_used=2,b=0,m=512,n=1,k=256)")
+# On Linux RDNA4 with HIP graphs enabled and an 8 MiB stack, 8192 copies of this
+# Q8_0 projection capture 24576 nodes. The benchmark must finish without overflowing
+# the host stack during graph instantiation. Run from the repository root:
+#   <build-dir>/bin/test-backend-ops perf -b ROCm0 --test-file engine/tests/ssd/fixtures/hip-graph-stream-k.txt
 llama_build(test-backend-ops.cpp get-model.cpp)
 llama_test(test-backend-ops ARGS test -o "${LLAMA_BACKEND_OPS_SMOKE_FILTER}")
 llama_test(test-backend-ops NAME test-backend-ops-full LABEL backend-full ARGS test)
@@ -1991,6 +1995,15 @@ endif()
 #   cmake --build <build-dir> --target test-cuda-fattn-512-support && <build-dir>/bin/test-cuda-fattn-512-support
 if ((GGML_CUDA OR GGML_HIP) AND TARGET ggml-cpu)
     llama_build(test-cuda-fattn-512-support.cpp)
+endif()
+
+# Run explicitly on an owned CUDA or HIP GPU, outside CTest.
+#   cmake --build <build-dir> --target test-cuda-mmvq-odd-rows && <build-dir>/bin/test-cuda-mmvq-odd-rows
+if ((GGML_CUDA OR GGML_HIP) AND TARGET ggml-cpu)
+    llama_build(test-cuda-mmvq-odd-rows.cpp)
+    if (UNIX AND NOT APPLE)
+        target_link_libraries(test-cuda-mmvq-odd-rows PRIVATE ${CMAKE_DL_LIBS})
+    endif()
 endif()
 
 llama_build(export-graph-ops.cpp)
