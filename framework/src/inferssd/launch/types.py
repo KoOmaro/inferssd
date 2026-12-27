@@ -2,12 +2,48 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Optional, cast
 
 # The typed server launch offloads this many positions, including the output.
 GPU_LAYERS = 99
+
+# llama_split_prefix checks the full path. The absolute parent alone can supply the prefix.
+_SPLIT_GGUF = re.compile(r"-[0-9]{5}-of-[0-9]{5}\.gguf\Z")
+
+
+def preserve_file_symlink(path: Path) -> Path:
+    """Resolve PATH's parent directories, keeping a file symlink only when its target loses naming.
+
+    Resolves the expanded parent directory before appending the final basename so directory
+    symlinks followed by ``..`` follow OS traversal semantics. When the final entry is a file
+    symlink:
+    - If the resolved target already carries a valid lowercase ``.gguf`` name (and split numbering
+      ``-XXXXX-of-YYYYY.gguf`` whenever the link itself is split-numbered), resolve to the target
+      so aliases, relocated ``--shard`` layouts, and updated revision links keep the canonical
+      target shard set without mixing stale sibling links.
+    - If the link provides lowercase ``.gguf`` or split numbering that the target lacks (such as
+      Hugging Face cache links ``snapshots/<rev>/Model-00001-of-00005.gguf -> blobs/<hash>``),
+      keep the link path so split discovery, ``--ssd-model-facts``, and the server see the
+      expected GGUF and shard names.
+    """
+    expanded = path.expanduser()
+    if not expanded.name or expanded.name in (".", ".."):
+        return expanded.resolve()
+    parent = expanded.parent if str(expanded.parent) else Path(".")
+    candidate = parent.resolve() / expanded.name
+    if not candidate.is_symlink():
+        return candidate
+
+    resolved = candidate.resolve()
+    if _SPLIT_GGUF.search(candidate.name) is not None:
+        return candidate if _SPLIT_GGUF.search(resolved.name) is None else resolved
+    if candidate.name.endswith(".gguf") and not resolved.name.endswith(".gguf"):
+        return candidate
+    return resolved
 
 
 @dataclass(frozen=True)
