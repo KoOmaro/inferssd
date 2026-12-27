@@ -385,7 +385,8 @@ static std::string build_query_string(const httplib::Request & req) {
 // using unique_ptr for request to allow safe capturing in lambdas
 using server_http_req_ptr = std::unique_ptr<server_http_req>;
 
-static void process_handler_response(server_http_req_ptr && request, server_http_res_ptr & response, httplib::Response & res) {
+static void process_handler_response(server_http_req_ptr && request, server_http_res_ptr & response,
+                                     httplib::Response & res, const std::string & method) {
     if (response->is_stream()) {
         res.status = response->status;
         set_headers(res, response->headers);
@@ -393,22 +394,41 @@ static void process_handler_response(server_http_req_ptr && request, server_http
         // convert to shared_ptr as both chunked_content_provider() and on_complete() need to use it
         std::shared_ptr<server_http_req> q_ptr = std::move(request);
         std::shared_ptr<server_http_res> r_ptr = std::move(response);
-        const auto chunked_content_provider = [response = r_ptr](size_t, httplib::DataSink & sink) -> bool {
+        struct stream_diag {
+            std::string path;
+            size_t      chunks_written = 0;
+            size_t      bytes_written  = 0;
+            bool        write_failed   = false;
+            bool        stream_ended   = false;
+        };
+        auto diag = std::make_shared<stream_diag>(stream_diag{ q_ptr->path });
+        const auto chunked_content_provider = [response = r_ptr, diag](size_t, httplib::DataSink & sink) -> bool {
             std::string chunk;
             bool has_next = response->next(chunk);
             if (!chunk.empty()) {
                 if (!sink.write(chunk.data(), chunk.size())) {
+                    diag->write_failed = true;
+                    SRV_WRN("http: stream write failed on %s after %zu chunks (%zu bytes)\n",
+                            diag->path.c_str(), diag->chunks_written, diag->bytes_written);
                     return false;
                 }
+                diag->chunks_written++;
+                diag->bytes_written += chunk.size();
                 SRV_DBG("http: streamed chunk: %s\n", chunk.c_str());
             }
             if (!has_next) {
+                diag->stream_ended = true;
                 sink.done();
                 SRV_DBG("%s", "http: stream ended\n");
             }
             return has_next;
         };
-        const auto on_complete = [request = q_ptr, response = r_ptr](bool) mutable {
+        const auto on_complete = [request = q_ptr, response = r_ptr, diag, is_head = method == "HEAD"](bool success) mutable {
+            // httplib routes HEAD to GET handlers but skips the provider and reports false on release.
+            if (!is_head && !success && !diag->write_failed && !diag->stream_ended) {
+                SRV_WRN("http: stream aborted on %s before completion (chunks=%zu, bytes=%zu)\n",
+                        diag->path.c_str(), diag->chunks_written, diag->bytes_written);
+            }
             response.reset(); // trigger the destruction of the response object
             request.reset();  // trigger the destruction of the request object
         };
@@ -432,7 +452,7 @@ void server_http_context::get(const std::string & path, const server_http_contex
             req.is_connection_closed
         });
         server_http_res_ptr response = handler(*request);
-        process_handler_response(std::move(request), response, res);
+        process_handler_response(std::move(request), response, res, req.method);
     });
 }
 
@@ -478,7 +498,7 @@ void server_http_context::post(const std::string & path, const server_http_conte
             req.is_connection_closed
         });
         server_http_res_ptr response = handler(*request);
-        process_handler_response(std::move(request), response, res);
+        process_handler_response(std::move(request), response, res, req.method);
     });
 }
 
