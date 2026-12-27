@@ -48,11 +48,25 @@ static constexpr __device__ vec_dot_q_cuda_t get_vec_dot_q_cuda(ggml_type type) 
     }
 }
 
-static constexpr __device__ bool mmvq_supports_hoisted_ncols(ggml_type type) {
+static constexpr __device__ bool mmvq_supports_hoisted_ncols(ggml_type type, int ncols_dst) {
     switch (type) {
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q6_K:
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_MXFP4:
             return true;
+        case GGML_TYPE_IQ4_XS:
+            // At ncols_dst <= 4 (nwarps=4), l-outer hoisting cuts N=4 register pressure below
+            // the 96-reg cliff (105 -> 95). At ncols_dst > 4 (nwarps=2), nvcc already CSE-hoists
+            // vec_dot_iq4_xs_q8_1 and the j-outer/i-inner loop order is faster.
+            return ncols_dst <= 4;
+        case GGML_TYPE_IQ2_XXS:
+            // Matches calc_nwarps (nwarps=4 for ncols_dst <= 4 vs nwarps=2 for ncols_dst >= 5):
+            // at ncols_dst <= 3, cached j-outer is faster; at ncols_dst == 4 (nwarps=4), hoisting
+            // grid unpacks improves latency; at ncols_dst >= 5 (nwarps=2), the 2-warp hoisted
+            // i-outer loop regresses vs the 2-warp j-outer loop (matching IQ4_XS).
+            return ncols_dst == 4;
         default:
             return false;
     }
@@ -66,6 +80,16 @@ static __device__ __forceinline__ void vec_dot_q_cuda_ncols(
         vec_dot_q4_K_q8_1_ncols<ncols_dst, stream>(vbq, y, kby, stride_col_y, kbx, iqs, acc);
     } else if constexpr (type == GGML_TYPE_Q5_K) {
         vec_dot_q5_K_q8_1_ncols<ncols_dst, stream>(vbq, y, kby, stride_col_y, kbx, iqs, acc);
+    } else if constexpr (type == GGML_TYPE_Q6_K) {
+        vec_dot_q6_K_q8_1_ncols<ncols_dst, stream>(vbq, y, kby, stride_col_y, kbx, iqs, acc);
+    } else if constexpr (type == GGML_TYPE_Q8_0) {
+        vec_dot_q8_0_q8_1_ncols<ncols_dst, stream>(vbq, y, kby, stride_col_y, kbx, iqs, acc);
+    } else if constexpr (type == GGML_TYPE_MXFP4) {
+        vec_dot_mxfp4_q8_1_ncols<ncols_dst, stream>(vbq, y, kby, stride_col_y, kbx, iqs, acc);
+    } else if constexpr (type == GGML_TYPE_IQ4_XS) {
+        vec_dot_iq4_xs_q8_1_ncols<ncols_dst, stream>(vbq, y, kby, stride_col_y, kbx, iqs, acc);
+    } else if constexpr (type == GGML_TYPE_IQ2_XXS) {
+        vec_dot_iq2_xxs_q8_1_ncols<ncols_dst, stream>(vbq, y, kby, stride_col_y, kbx, iqs, acc);
     }
 }
 
@@ -535,7 +559,7 @@ static __global__ void mul_mat_vec_q(
 
     const block_q8_1 * y = ((const block_q8_1 *) vy) + sample_y*stride_sample_y + channel_y*stride_channel_y;
     const int kbx_offset = sample_x*stride_sample_x + channel_x*stride_channel_x + row0*stride_row_x;
-    constexpr bool use_hoisted_ncols = ncols_dst > 1 && !has_fusion && mmvq_supports_hoisted_ncols(type);
+    constexpr bool use_hoisted_ncols = ncols_dst > 1 && !has_fusion && mmvq_supports_hoisted_ncols(type, ncols_dst);
 
     for (int kbx = tid / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
         const int kby = kbx * (qk/QK8_1); // y block index that aligns with kbx
