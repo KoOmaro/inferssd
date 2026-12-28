@@ -79,9 +79,9 @@ inline void cuda_admission_headroom(
 }
 
 // On a discrete GPU, an unarmed elastic tier defers decode allocations that only dip into the
-// context reserve (leaving GGML_CUDA_RECLAIM_LATER to the next quiescent token boundary). Once
-// raw physical free VRAM is below `requested`, ggml_cuda_reserve_memory() cannot accept
-// RECLAIM_LATER (its guard requires `size <= free`), so deferring would fail immediately.
+// context reserve until the next quiescent token boundary. If the tier sees less than
+// `requested` free, reclaim synchronously when possible. A deferred allocation still
+// needs enough physical memory at admission.
 [[nodiscard]] inline bool cuda_unarmed_reclaim_can_defer(
         bool   unified,
         size_t requested,
@@ -112,6 +112,28 @@ inline void cuda_admission_headroom(
         shortfall = std::max(shortfall, raw_need);
     }
     return shortfall;
+}
+
+// Admit a deferred reclaim (RECLAIM_LATER) against raw physical free memory.
+// When the pre-reclaim reading was below `size`, refresh device memory once so a
+// concurrent or just-completed free observed by the reclaimer does not spuriously
+// reject the allocation on a stale pre-call reading.
+template <typename RefreshMemory>
+[[nodiscard]] inline bool cuda_admit_deferred_reclaim(
+        size_t           size,
+        size_t *         free_bytes,
+        size_t *         total_bytes,
+        RefreshMemory && refresh_memory) noexcept(noexcept(refresh_memory(free_bytes, total_bytes))) {
+    if (size <= *free_bytes) {
+        return true;
+    }
+    size_t refreshed_free = 0, refreshed_total = 0;
+    if (!refresh_memory(&refreshed_free, &refreshed_total)) {
+        return false;
+    }
+    *free_bytes  = refreshed_free;
+    *total_bytes = refreshed_total;
+    return size <= *free_bytes;
 }
 
 }} // namespace ssd::gpu
