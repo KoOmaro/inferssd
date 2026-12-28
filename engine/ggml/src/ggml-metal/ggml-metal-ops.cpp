@@ -2992,6 +2992,16 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
            op->src[0]->type == GGML_TYPE_Q2_K ||
            op->src[0]->type == GGML_TYPE_Q3_K ||
            false) && (ne11 >= 4 && ne11 <= 8)
+         ) ||
+         (
+          (
+           op->src[0]->type == GGML_TYPE_Q5_K ||
+           op->src[0]->type == GGML_TYPE_Q6_K ||
+           false) && (ne11 == 2) &&
+          !ggml_is_transposed(op->src[0]) && !ggml_is_transposed(op->src[1]) &&
+          nb00 == ggml_type_size(op->src[0]->type) &&
+          nb10 == sizeof(float) && nb11 % 16 == 0 && nb12 % 16 == 0 && nb13 % 16 == 0 &&
+          ggml_metal_get_buffer_id(op->src[1]).offs % 16 == 0
          )
         )
        ) {
