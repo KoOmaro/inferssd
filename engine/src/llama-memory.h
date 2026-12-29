@@ -65,6 +65,13 @@ struct llama_kv_spill_budget {
     std::map<ggml_backend_dev_t, size_t> device_q8_limit;
     // Whether each GPU device shares host RAM (Apple Silicon, GB10, UMA).
     std::map<ggml_backend_dev_t, bool> device_shared;
+    // Whether each GPU device exceeds its limit even at the initial growth step (so early
+    // sub-caches sharing this budget reserve single-layer staging room during create_memory).
+    std::map<ggml_backend_dev_t, bool> device_initial_spill;
+    // Remaining unallocated minimum initial-step growable footprint (Q8 when dynamic_q8,
+    // else uncompressed) across sub-caches sharing this budget during create_memory().
+    size_t initial_pending_host = 0;
+    std::map<ggml_backend_dev_t, size_t> initial_pending_dev;
     // Max single-layer K+V staging bytes per logical cell on each GPU device.
     std::map<ggml_backend_dev_t, size_t> stage_row_bytes;
     // Current logical cell count of the active growable caches sharing this budget.
@@ -322,6 +329,9 @@ struct llama_memory_params {
 
     // use full-size SWA cache
     bool swa_full;
+
+    // optional spill budget used during initial growable KV cache allocation
+    std::shared_ptr<llama_kv_spill_budget> spill_budget = {};
 };
 
 enum llama_memory_status {
@@ -473,6 +483,22 @@ struct llama_memory_i {
     // Projected memory breakdown if all dynamic-Q8-eligible layers are compressed to Q8_0.
     // Returns an empty map when dynamic Q8 is not eligible.
     virtual std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown_dynamic_q8() const { return {}; }
+
+    // Initial-step breakdown separating growable sub-caches' actual first-step footprint (at
+    // Q8_0 when dynamic_q8 && eligible, else uncompressed) from fixed / non-spillable storage
+    // (including caches whose logical_size_max <= resident_cells and thus bypass the spill budget).
+    virtual void memory_initial_breakdown(
+            bool dynamic_q8,
+            uint32_t resident_cells,
+            std::map<ggml_backend_buffer_type_t, size_t> & growable_out,
+            std::map<ggml_backend_buffer_type_t, size_t> & fixed_out) const {
+        (void) dynamic_q8;
+        (void) resident_cells;
+        (void) growable_out;
+        for (const auto & [buft, bytes] : memory_breakdown()) {
+            fixed_out[buft] += bytes;
+        }
+    }
 
     //
     // cells allocated as they are used (llama_kv_cache)

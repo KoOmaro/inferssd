@@ -105,6 +105,21 @@ public:
     // The cells a cache allocates at a time as it is used (n_grow); 0 allocates all of them at once.
     static constexpr uint32_t n_grow_default = 8192;
 
+    // Scopes an initial spill budget across llama_model::create_memory() so growable sub-caches
+    // share one budget and spill overflow layers at creation when a single growth step exceeds VRAM.
+    struct scoped_initial_spill_budget {
+        std::shared_ptr<llama_kv_spill_budget> prev;
+        explicit scoped_initial_spill_budget(std::shared_ptr<llama_kv_spill_budget> budget) noexcept;
+        ~scoped_initial_spill_budget();
+        scoped_initial_spill_budget(const scoped_initial_spill_budget &) = delete;
+        scoped_initial_spill_budget & operator=(const scoped_initial_spill_budget &) = delete;
+    };
+
+    // Disables dynamic Q8_0 on `budget` and re-allocates any already-quantized empty initial caches
+    // into uncompressed stores (spilling overflow to HOST/SSD if needed). Returns false if any layer
+    // cannot be placed without dynamic Q8_0.
+    static bool disable_dynamic_q8_for_budget(const std::shared_ptr<llama_kv_spill_budget> & budget);
+
     llama_kv_cache(
             const llama_model & model,
                     ggml_type   type_k,
@@ -187,6 +202,11 @@ public:
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown_dynamic_q8() const override;
+    void memory_initial_breakdown(
+            bool dynamic_q8,
+            uint32_t resident_cells,
+            std::map<ggml_backend_buffer_type_t, size_t> & growable_out,
+            std::map<ggml_backend_buffer_type_t, size_t> & fixed_out) const override;
 
     enum class kv_tier : uint8_t {
         RESIDENT, // layer's original home growable buffer (VRAM / UMA / CPU)
@@ -241,6 +261,7 @@ public:
     bool     is_layer_quantized(int32_t il) const;
     uint32_t get_n_layers_quantized() const;
     bool     get_can_dynamic_q8() const;
+    std::shared_ptr<llama_kv_spill_budget> get_spill_budget() const { return spill_budget; }
     ggml_type get_layer_type_k(int32_t il) const;
     ggml_type get_layer_type_v(int32_t il) const;
 
@@ -645,6 +666,9 @@ private:
     // the cells allocated at a time; 0: all of them were allocated at once
     uint32_t n_grow = 0;
 
+    // initial growth step even when sizing under no_alloc (0 when fixed-size / non-growable)
+    uint32_t grow_step = 0;
+
     // how many times the cells allocated changed
     uint32_t generation = 0;
 
@@ -695,6 +719,7 @@ private:
                         kv_tier new_tier, uint32_t new_cells);
     void rebind_layer_views(kv_layer & layer);
     void rebuild_store_ssd(kv_store & store, ggml_type new_type, void * addr, ggml_backend_buffer_ptr & ssd_buf) const;
+    bool init_ssd_offsets();
     bool ensure_ssd_backing(size_t initial_active_bytes = 0);
     void maybe_release_ssd_backing();
     void reset_ssd_prefaulted() const noexcept;
@@ -729,6 +754,16 @@ private:
     // allow_ssd_fallback is true and host allocation is refused).
     bool apply_layer_moves(const std::vector<layer_move> & moves, uint32_t n_old, uint32_t n_target,
                            bool restoring, bool allow_ssd_fallback);
+    struct spill_plan {
+        std::vector<kv_tier> tier;
+        std::vector<bool>    quantized;
+    };
+    // Shared tier/quantization planner used by both initial cache creation (n_committed == 0)
+    // and proactive growth before expanding to n cells.
+    spill_plan plan_spills(uint32_t n, bool is_initial = false) const;
+    // Allocates empty layer stores directly into planned initial tiers with live OOM reconciliation.
+    bool alloc_initial_spilled_layers(uint32_t n_cells, bool & any_init_q8,
+                                      std::vector<uint8_t> * accounted_out = nullptr);
     // Proactive tier adjustment before growing to n cells.
     void plan_and_apply_spills(uint32_t n_old, uint32_t n, bool restoring);
     // Reactive fallback when commit() refuses growth: demotes one layer to free room.
