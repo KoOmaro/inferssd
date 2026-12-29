@@ -663,3 +663,26 @@ def test_memory_probe_wherever_cuda_runs():
     assert "memory" in probe_versions("windows", cuda)
     assert "memory" not in probe_versions("windows", vulkan)
     assert "memory" not in probe_versions("linux", [])
+
+
+def test_regular_files_skips_unreadable_entries_during_directory_walk(tmp_path, monkeypatch):
+    broken = tmp_path / "sub" / "disappearing.bin"
+    broken.parent.mkdir()
+    broken.write_bytes(b"temp")
+    good = broken.parent / "model.gguf"
+    good.write_bytes(b"weights")
+
+    real_isfile = os.path.isfile
+
+    def remove_after_check(path):
+        is_file = real_isfile(path)
+        if is_file and path == str(broken):
+            broken.unlink()
+        return is_file
+
+    monkeypatch.setattr(os.path, "isfile", remove_after_check)
+    found = NativeHost().regular_files(str(tmp_path))
+    assert found == [(os.path.realpath(str(good)), 7)]
+
+    with pytest.raises(FileNotFoundError):
+        NativeHost().regular_files(str(tmp_path / "does-not-exist.gguf"))
