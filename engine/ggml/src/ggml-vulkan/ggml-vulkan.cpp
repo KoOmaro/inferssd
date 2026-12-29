@@ -1192,7 +1192,13 @@ struct vk_device_struct {
     ~vk_device_struct() {
         VK_LOG_DEBUG("destroy device " << name);
 
-        device.destroyFence(fence);
+        if (!device) {
+            return;
+        }
+
+        if (fence) {
+            device.destroyFence(fence);
+        }
 
         ggml_vk_destroy_buffer(sync_staging);
         for (auto & entry : kv_pinned_host) {
@@ -1213,7 +1219,9 @@ struct vk_device_struct {
         }
         all_pipelines.clear();
 
-        device.destroyDescriptorSetLayout(dsl);
+        if (dsl) {
+            device.destroyDescriptorSetLayout(dsl);
+        }
 
         device.destroy();
     }
@@ -1230,8 +1238,10 @@ void vk_command_pool::init(vk_device& device, vk_queue *q_) {
 }
 
 void vk_command_pool::destroy(vk::Device& device) {
-    device.destroyCommandPool(pool);
-    pool = nullptr;
+    if (pool) {
+        device.destroyCommandPool(pool);
+        pool = nullptr;
+    }
     cmd_buffers.clear();
 }
 
@@ -6182,6 +6192,136 @@ static void ggml_vk_log_device_refused(size_t idx, const vk::PhysicalDevicePrope
         missing.empty() ? "none" : missing.c_str(), layers.empty() ? "none" : layers.c_str());
 }
 
+static void ggml_vk_configure_coopmat_and_extensions(
+        vk_device_struct & device,
+#if defined(VK_KHR_cooperative_matrix)
+        const std::vector<VkCooperativeMatrixPropertiesKHR> & cm_props,
+#endif
+        bool bfloat16_support,
+        bool shader_bf16_coopmat_feature,
+        bool disable_bf16_env,
+        std::vector<const char *> & device_extensions) {
+#if defined(VK_KHR_shader_bfloat16)
+    if (bfloat16_support && !disable_bf16_env) {
+        device_extensions.push_back("VK_KHR_shader_bfloat16");
+    }
+#else
+    GGML_UNUSED(bfloat16_support);
+    GGML_UNUSED(shader_bf16_coopmat_feature);
+    GGML_UNUSED(disable_bf16_env);
+#endif
+
+#if defined(VK_KHR_cooperative_matrix)
+    if (device.coopmat_support) {
+        VK_LOG_DEBUG("ggml_vulkan: Cooperative Matrix Shapes: " << cm_props.size());
+
+        for (const auto & prop : cm_props) {
+            VK_LOG_DEBUG("ggml_vulkan: M: " << prop.MSize << " N: " << prop.NSize << " K: " << prop.KSize << " A: " << vk::to_string((vk::ComponentTypeKHR)prop.AType) << " B: " << vk::to_string((vk::ComponentTypeKHR)prop.BType) << " C: " << vk::to_string((vk::ComponentTypeKHR)prop.CType) << " Result: " << vk::to_string((vk::ComponentTypeKHR)prop.ResultType) << " saturatingAccumulation: " << prop.saturatingAccumulation << " scope: " << vk::to_string((vk::ScopeKHR)prop.scope));
+
+            if ((vk::ComponentTypeKHR)prop.AType == vk::ComponentTypeKHR::eFloat16 &&
+                (vk::ComponentTypeKHR)prop.BType == vk::ComponentTypeKHR::eFloat16 &&
+                (vk::ScopeKHR)prop.scope == vk::ScopeKHR::eSubgroup
+            ) {
+                if ((vk::ComponentTypeKHR)prop.CType == vk::ComponentTypeKHR::eFloat32 &&
+                    (vk::ComponentTypeKHR)prop.ResultType == vk::ComponentTypeKHR::eFloat32) {
+                    // coopmat sizes not set yet
+                    if (device.coopmat_m == 0) {
+                        device.coopmat_acc_f32_support = true;
+                        device.coopmat_m = prop.MSize;
+                        device.coopmat_n = prop.NSize;
+                        device.coopmat_k = prop.KSize;
+                    } else if (device.coopmat_m == prop.MSize && device.coopmat_n == prop.NSize && device.coopmat_k == prop.KSize) {
+                        // Only enable if shape is identical
+                        device.coopmat_acc_f32_support = true;
+                    }
+                    if (prop.MSize == 16 && prop.NSize == 16 && prop.KSize == 16) {
+                        device.coopmat_support_16x16x16_f32acc = true;
+                    } else if (prop.MSize == 8 && prop.NSize == 16 && prop.KSize == 16) {
+                        device.coopmat_support_8x16x16_f32acc = true;
+                    }
+                } else if ((vk::ComponentTypeKHR)prop.CType == vk::ComponentTypeKHR::eFloat16 &&
+                           (vk::ComponentTypeKHR)prop.ResultType == vk::ComponentTypeKHR::eFloat16) {
+                    // coopmat sizes not set yet
+                    if (device.coopmat_m == 0) {
+                        device.coopmat_acc_f16_support = true;
+                        device.coopmat_m = prop.MSize;
+                        device.coopmat_n = prop.NSize;
+                        device.coopmat_k = prop.KSize;
+                    } else if (device.coopmat_m == prop.MSize && device.coopmat_n == prop.NSize && device.coopmat_k == prop.KSize) {
+                        // Only enable if shape is identical
+                        device.coopmat_acc_f16_support = true;
+                    }
+                    if (prop.MSize == 16 && prop.NSize == 16 && prop.KSize == 16) {
+                        device.coopmat_support_16x16x16_f16acc = true;
+                    } else if (prop.MSize == 8 && prop.NSize == 16 && prop.KSize == 16) {
+                        device.coopmat_support_8x16x16_f16acc = true;
+                    }
+                }
+            } else if ((vk::ComponentTypeKHR)prop.AType      == vk::ComponentTypeKHR::eSint8 &&
+                       (vk::ComponentTypeKHR)prop.BType      == vk::ComponentTypeKHR::eSint8 &&
+                       (vk::ComponentTypeKHR)prop.CType      == vk::ComponentTypeKHR::eSint32 &&
+                       (vk::ComponentTypeKHR)prop.ResultType == vk::ComponentTypeKHR::eSint32 &&
+                       (vk::ScopeKHR)prop.scope == vk::ScopeKHR::eSubgroup &&
+                       device.coopmat_int_m == 0
+            ) {
+                device.coopmat_int_support = true;
+                device.coopmat_int_m = prop.MSize;
+                device.coopmat_int_n = prop.NSize;
+                device.coopmat_int_k = prop.KSize;
+            }
+#if defined(VK_KHR_shader_bfloat16) && defined(GGML_VULKAN_BFLOAT16_GLSLC_SUPPORT)
+            if (bfloat16_support &&
+                shader_bf16_coopmat_feature &&
+                !disable_bf16_env &&
+                prop.AType == VK_COMPONENT_TYPE_BFLOAT16_KHR &&
+                prop.BType == VK_COMPONENT_TYPE_BFLOAT16_KHR &&
+                prop.CType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                prop.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                (vk::ScopeKHR)prop.scope == vk::ScopeKHR::eSubgroup
+            ) {
+                // coopmat sizes not set yet
+                if (device.coopmat_m == 0) {
+                    device.coopmat_bf16_support = true;
+                    device.coopmat_m = prop.MSize;
+                    device.coopmat_n = prop.NSize;
+                    device.coopmat_k = prop.KSize;
+                } else if (device.coopmat_m == prop.MSize && device.coopmat_n == prop.NSize && device.coopmat_k == prop.KSize) {
+                    // Only enable if shape is identical
+                    device.coopmat_bf16_support = true;
+                }
+            }
+#endif
+        }
+
+        if (device.coopmat_m == 0 || !device.coopmat_acc_f32_support) {
+            // No suitable matmul mode found
+            GGML_LOG_DEBUG("ggml_vulkan: WARNING: No suitable matrix core mode found. Disabling matrix cores.\n");
+            device.coopmat_support = false;
+            device.coopmat_bf16_support = false;
+        }
+        if (disable_bf16_env) {
+            device.coopmat_bf16_support = false;
+        }
+    }
+
+    if (device.coopmat_support) {
+        device_extensions.push_back("VK_KHR_cooperative_matrix");
+    }
+#endif
+}
+
+// A refused device must not satisfy the next lookup. The caller keeps its local
+// reference for logging while the exception propagates.
+template <typename Create>
+static vk::Device ggml_vk_create_device(vk_device & cached, Create create) {
+    try {
+        return create();
+    } catch (const vk::SystemError &) {
+        cached.reset();
+        throw;
+    }
+}
+
 static vk_device ggml_vk_get_device(size_t idx) {
     VK_LOG_DEBUG("ggml_vk_get_device(" << idx << ")");
 
@@ -6545,7 +6685,6 @@ static vk_device ggml_vk_get_device(size_t idx) {
         if (bfloat16_support) {
             last_struct->pNext = (VkBaseOutStructure *)&bfloat16_features;
             last_struct = (VkBaseOutStructure *)&bfloat16_features;
-            device_extensions.push_back("VK_KHR_shader_bfloat16");
         }
 #endif
 
@@ -6718,10 +6857,9 @@ static vk_device ggml_vk_get_device(size_t idx) {
         }
 
 #if defined(VK_KHR_cooperative_matrix)
+        std::vector<VkCooperativeMatrixPropertiesKHR> cm_props;
         if (device->coopmat_support) {
             // Query supported shapes
-            std::vector<VkCooperativeMatrixPropertiesKHR> cm_props;
-
             PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR pfn_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR =
                 (PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR)vkGetInstanceProcAddr(vk_instance.instance, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR");
 
@@ -6736,103 +6874,21 @@ static vk_device ggml_vk_get_device(size_t idx) {
             }
 
             pfn_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(device->physical_device, &cm_props_num, cm_props.data());
-
-            VK_LOG_DEBUG("ggml_vulkan: Cooperative Matrix Shapes: " << cm_props.size());
-
-            for (auto& prop : cm_props) {
-                VK_LOG_DEBUG("ggml_vulkan: M: " << prop.MSize << " N: " << prop.NSize << " K: " << prop.KSize << " A: " << vk::to_string((vk::ComponentTypeKHR)prop.AType) << " B: " << vk::to_string((vk::ComponentTypeKHR)prop.BType) << " C: " << vk::to_string((vk::ComponentTypeKHR)prop.CType) << " Result: " << vk::to_string((vk::ComponentTypeKHR)prop.ResultType) << " saturatingAccumulation: " << prop.saturatingAccumulation << " scope: " << vk::to_string((vk::ScopeKHR)prop.scope));
-
-                if ((vk::ComponentTypeKHR)prop.AType == vk::ComponentTypeKHR::eFloat16 &&
-                    (vk::ComponentTypeKHR)prop.BType == vk::ComponentTypeKHR::eFloat16 &&
-                    (vk::ScopeKHR)prop.scope == vk::ScopeKHR::eSubgroup
-                ) {
-                    if ((vk::ComponentTypeKHR)prop.CType == vk::ComponentTypeKHR::eFloat32 &&
-                        (vk::ComponentTypeKHR)prop.ResultType == vk::ComponentTypeKHR::eFloat32) {
-                        // coopmat sizes not set yet
-                        if (device->coopmat_m == 0) {
-                            device->coopmat_acc_f32_support = true;
-                            device->coopmat_m = prop.MSize;
-                            device->coopmat_n = prop.NSize;
-                            device->coopmat_k = prop.KSize;
-                        } else if (device->coopmat_m == prop.MSize && device->coopmat_n == prop.NSize && device->coopmat_k == prop.KSize) {
-                            // Only enable if shape is identical
-                            device->coopmat_acc_f32_support = true;
-                        }
-                        if (prop.MSize == 16 && prop.NSize == 16 && prop.KSize == 16) {
-                            device->coopmat_support_16x16x16_f32acc = true;
-                        } else if (prop.MSize == 8 && prop.NSize == 16 && prop.KSize == 16) {
-                            device->coopmat_support_8x16x16_f32acc = true;
-                        }
-                    } else if ((vk::ComponentTypeKHR)prop.CType == vk::ComponentTypeKHR::eFloat16 &&
-                               (vk::ComponentTypeKHR)prop.ResultType == vk::ComponentTypeKHR::eFloat16) {
-                        // coopmat sizes not set yet
-                        if (device->coopmat_m == 0) {
-                            device->coopmat_acc_f16_support = true;
-                            device->coopmat_m = prop.MSize;
-                            device->coopmat_n = prop.NSize;
-                            device->coopmat_k = prop.KSize;
-                        } else if (device->coopmat_m == prop.MSize && device->coopmat_n == prop.NSize && device->coopmat_k == prop.KSize) {
-                            // Only enable if shape is identical
-                            device->coopmat_acc_f16_support = true;
-                        }
-                        if (prop.MSize == 16 && prop.NSize == 16 && prop.KSize == 16) {
-                            device->coopmat_support_16x16x16_f16acc = true;
-                        } else if (prop.MSize == 8 && prop.NSize == 16 && prop.KSize == 16) {
-                            device->coopmat_support_8x16x16_f16acc = true;
-                        }
-                    }
-                } else if ((vk::ComponentTypeKHR)prop.AType      == vk::ComponentTypeKHR::eSint8 &&
-                           (vk::ComponentTypeKHR)prop.BType      == vk::ComponentTypeKHR::eSint8 &&
-                           (vk::ComponentTypeKHR)prop.CType      == vk::ComponentTypeKHR::eSint32 &&
-                           (vk::ComponentTypeKHR)prop.ResultType == vk::ComponentTypeKHR::eSint32 &&
-                           (vk::ScopeKHR)prop.scope == vk::ScopeKHR::eSubgroup &&
-                           device->coopmat_int_m == 0
-                ) {
-                    device->coopmat_int_support = true;
-                    device->coopmat_int_m = prop.MSize;
-                    device->coopmat_int_n = prop.NSize;
-                    device->coopmat_int_k = prop.KSize;
-                }
-#if defined(VK_KHR_shader_bfloat16) && defined(GGML_VULKAN_BFLOAT16_GLSLC_SUPPORT)
-                if (prop.AType == VK_COMPONENT_TYPE_BFLOAT16_KHR &&
-                    prop.BType == VK_COMPONENT_TYPE_BFLOAT16_KHR &&
-                    prop.CType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
-                    prop.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
-                    (vk::ScopeKHR)prop.scope == vk::ScopeKHR::eSubgroup
-                ) {
-                    // coopmat sizes not set yet
-                    if (device->coopmat_m == 0) {
-                        device->coopmat_bf16_support = true;
-                        device->coopmat_m = prop.MSize;
-                        device->coopmat_n = prop.NSize;
-                        device->coopmat_k = prop.KSize;
-                    } else if (device->coopmat_m == prop.MSize && device->coopmat_n == prop.NSize && device->coopmat_k == prop.KSize) {
-                        // Only enable if shape is identical
-                        device->coopmat_bf16_support = true;
-                    }
-                }
+        }
 #endif
-            }
-
-            if (device->coopmat_m == 0 || !device->coopmat_acc_f32_support) {
-                // No suitable matmul mode found
-                GGML_LOG_DEBUG("ggml_vulkan: WARNING: No suitable matrix core mode found. Disabling matrix cores.\n");
-                device->coopmat_support = false;
-            }
-            if (getenv("GGML_VK_DISABLE_BFLOAT16")) {
-                device->coopmat_bf16_support = false;
-            }
-        }
-
-        if (device->coopmat_support) {
-            device_extensions.push_back("VK_KHR_cooperative_matrix");
-        }
+        ggml_vk_configure_coopmat_and_extensions(
+            *device,
+#if defined(VK_KHR_cooperative_matrix)
+            cm_props,
+#endif
+            bfloat16_support,
 #if defined(VK_KHR_shader_bfloat16)
-        if (device->coopmat_bf16_support) {
-            device_extensions.push_back("VK_KHR_shader_bfloat16");
-        }
+            bfloat16_features.shaderBFloat16CooperativeMatrix != 0,
+#else
+            false,
 #endif
-#endif
+            getenv("GGML_VK_DISABLE_BFLOAT16") != nullptr,
+            device_extensions);
         device->name = GGML_VK_NAME + std::to_string(idx);
 
         device_create_info
@@ -6841,7 +6897,9 @@ static vk_device ggml_vk_get_device(size_t idx) {
             .setPEnabledExtensionNames(device_extensions);
         device_create_info.setPNext(&device_features2);
         try {
-            device->device = device->physical_device.createDevice(device_create_info);
+            device->device = ggml_vk_create_device(vk_instance.devices[idx], [&] {
+                return device->physical_device.createDevice(device_create_info);
+            });
         } catch (const vk::SystemError & e) {
             ggml_vk_log_device_refused(idx, device->properties, driver_props, ext_props, device_extensions, e.what());
             throw;
@@ -22435,6 +22493,99 @@ static void ggml_backend_vk_test_get_sync_staging_stats(
     if (transfer_cmds) { *transfer_cmds = ctx->transfer_cmd_pool.cmd_buffers.size(); }
 }
 
+static bool ggml_backend_vk_test_destroy_uninitialized_device() {
+    vk_device cached = std::make_shared<vk_device_struct>();
+    cached->name = "VulkanTestNull";
+    try {
+        ggml_vk_create_device(cached, []() -> vk::Device {
+            throw vk::SystemError(vk::Result::eErrorExtensionNotPresent, "test device creation refused");
+        });
+    } catch (const vk::SystemError & e) {
+        return !cached && e.code().value() == VK_ERROR_EXTENSION_NOT_PRESENT;
+    }
+    return false;
+}
+
+static bool ggml_backend_vk_test_configure_coopmat_and_extensions(
+        bool coopmat_support,
+        bool bfloat16_support,
+        bool shader_bf16_coopmat_feature,
+        bool disable_bf16_env,
+        bool include_f16_f32_shape,
+        bool include_bf16_f32_shape,
+        bool * out_coopmat_support,
+        bool * out_coopmat_bf16_support,
+        int  * out_bf16_ext_count,
+        int  * out_coopmat_ext_count) {
+    vk_device_struct dev;
+    dev.coopmat_support = coopmat_support;
+    dev.coopmat_m = 0;
+    dev.coopmat_n = 0;
+    dev.coopmat_k = 0;
+    dev.coopmat_acc_f32_support = false;
+    dev.coopmat_acc_f16_support = false;
+    dev.coopmat_bf16_support = false;
+    std::vector<const char *> exts;
+#if defined(VK_KHR_cooperative_matrix)
+    std::vector<VkCooperativeMatrixPropertiesKHR> props;
+    if (include_f16_f32_shape) {
+        VkCooperativeMatrixPropertiesKHR p {};
+        p.sType      = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
+        p.MSize      = 16;
+        p.NSize      = 16;
+        p.KSize      = 16;
+        p.AType      = VK_COMPONENT_TYPE_FLOAT16_KHR;
+        p.BType      = VK_COMPONENT_TYPE_FLOAT16_KHR;
+        p.CType      = VK_COMPONENT_TYPE_FLOAT32_KHR;
+        p.ResultType = VK_COMPONENT_TYPE_FLOAT32_KHR;
+        p.scope      = VK_SCOPE_SUBGROUP_KHR;
+        props.push_back(p);
+    }
+#if defined(VK_KHR_shader_bfloat16)
+    if (include_bf16_f32_shape) {
+        VkCooperativeMatrixPropertiesKHR p {};
+        p.sType      = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
+        p.MSize      = 16;
+        p.NSize      = 16;
+        p.KSize      = 16;
+        p.AType      = VK_COMPONENT_TYPE_BFLOAT16_KHR;
+        p.BType      = VK_COMPONENT_TYPE_BFLOAT16_KHR;
+        p.CType      = VK_COMPONENT_TYPE_FLOAT32_KHR;
+        p.ResultType = VK_COMPONENT_TYPE_FLOAT32_KHR;
+        p.scope      = VK_SCOPE_SUBGROUP_KHR;
+        props.push_back(p);
+    }
+#else
+    GGML_UNUSED(include_bf16_f32_shape);
+#endif
+    ggml_vk_configure_coopmat_and_extensions(
+        dev, props, bfloat16_support, shader_bf16_coopmat_feature, disable_bf16_env, exts);
+#else
+    GGML_UNUSED(include_f16_f32_shape);
+    GGML_UNUSED(include_bf16_f32_shape);
+    ggml_vk_configure_coopmat_and_extensions(
+        dev, bfloat16_support, shader_bf16_coopmat_feature, disable_bf16_env, exts);
+#endif
+    int bf16_count = 0;
+    int cm_count   = 0;
+    for (const char * ext : exts) {
+        if (strcmp(ext, "VK_KHR_shader_bfloat16") == 0) {
+            ++bf16_count;
+        } else if (strcmp(ext, "VK_KHR_cooperative_matrix") == 0) {
+            ++cm_count;
+        }
+    }
+    if (out_coopmat_support)      { *out_coopmat_support      = dev.coopmat_support; }
+    if (out_coopmat_bf16_support) { *out_coopmat_bf16_support = dev.coopmat_bf16_support; }
+    if (out_bf16_ext_count)       { *out_bf16_ext_count       = bf16_count; }
+    if (out_coopmat_ext_count)    { *out_coopmat_ext_count    = cm_count; }
+#if defined(VK_KHR_cooperative_matrix) && defined(VK_KHR_shader_bfloat16) && defined(GGML_VULKAN_BFLOAT16_GLSLC_SUPPORT)
+    return true;
+#else
+    return false;
+#endif
+}
+
 static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_set_abort_callback") == 0) {
@@ -22531,6 +22682,12 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_vk_test_get_sync_staging_stats") == 0) {
         return (void *) ggml_backend_vk_test_get_sync_staging_stats;
+    }
+    if (strcmp(name, "ggml_vk_test_destroy_uninitialized_device") == 0) {
+        return (void *) ggml_backend_vk_test_destroy_uninitialized_device;
+    }
+    if (strcmp(name, "ggml_vk_test_configure_coopmat_and_extensions") == 0) {
+        return (void *) ggml_backend_vk_test_configure_coopmat_and_extensions;
     }
     return nullptr;
 }
