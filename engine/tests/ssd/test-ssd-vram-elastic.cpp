@@ -760,6 +760,44 @@ int main() {
         inputs.unset("tier.safety_mib");
     }
 
+    // Either reservation alone must survive the next chunk after all decode blocks are reclaimed.
+    for (bool grouped : {true, false}) {
+        common_environment(inputs);
+        inputs.set("tier.global", "1");
+        inputs.set("tier.demand_reclaim", "1");
+        tier t(20 * stride, inputs.tier_policy());
+        int slot = -1;
+        t.begin(34, 1, true);
+        lifecycle_prepare(t, &key, 1, &slot);
+        t.finish(output.data(), 256);
+        if (grouped && !t.group) { continue; }
+        if (unified) { t.begin(34, 2, true); }
+        t.prepare_prefill_reclaim();
+        while (!t.blocks.empty()) {
+            require(t.free_last_block("drain_for_prefill", false), "could not reclaim decode block");
+        }
+        require(!t.has_storage(), "expected zero decode blocks before multi-chunk prefill");
+        if (grouped) {
+            t.reserve_prefill_engine(64);
+            require(t.group_rows == 64 && !t.prefill_transient_arena, "expected only grouped prefill rows");
+        } else {
+            t.allocate_prefill_transient(t.prefill_transient_slots);
+            require(t.prefill_transient_arena && !t.group_rows, "expected only the transient prefill arena");
+        }
+        const auto scratch = t.prefill_transient_arena;
+        t.phase_complete(false);
+        t.begin(34, 0, false);
+        if (grouped) {
+            require(t.group_rows == 64,
+                    "next prefill chunk begin() tore down grouped prefill engine when decode blocks were empty");
+        } else {
+            require(t.prefill_transient_arena == scratch,
+                    "next prefill chunk begin() tore down prefill transient arena when decode blocks were empty");
+        }
+        t.phase_complete(true);
+        require(!t.group_rows && !t.prefill_transient_arena, "phase_complete(decode) did not release prefill storage");
+    }
+
     std::printf("REAL_CUDA_ELASTIC_PASS assertions=%d unified=%d\n",assertions,int(unified));
     return 0;
 } catch (const std::exception & e) {
