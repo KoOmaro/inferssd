@@ -36,6 +36,7 @@ extern "C" const ssd::gpu::provider_v1 * ggml_backend_cuda_ssd_api_v1();
 #include "ggml-cuda/getrows.cuh"
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/mmf.cuh"
+#include "ggml-cuda/mmf-iq1m.cuh"
 #include "ggml-cuda/mmq.cuh"
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/mmvf-f16-cpu.cuh"
@@ -3362,6 +3363,39 @@ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
     return true;
 }
 
+// MMVQ cannot clear the tail of a compute-buffer view without overwriting its backing tensor.
+// During graph reserve the view can still be unbound. Check its backing buffer in that case.
+static bool ggml_cuda_bad_padding_clear(const ggml_tensor * src0) {
+    if (!src0->view_src) {
+        return false;
+    }
+    auto buffer = src0->buffer;
+    if (!buffer && src0->type == GGML_TYPE_IQ1_M) {
+        // A synthetic expert slice may itself point to an unbound view.
+        for (const ggml_tensor * base = src0->view_src; base && !buffer; base = base->view_src) {
+            buffer = base->buffer;
+        }
+        if (!buffer) {
+            // Graph-allocated weights will use the compute buffer.
+            return src0->ne[0] % MATRIX_ROW_PADDING != 0;
+        }
+    }
+    return buffer && ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
+           ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(buffer, src0);
+}
+
+static bool ggml_cuda_mul_mat_id_layout_supported(const ggml_tensor * dst) {
+    const ggml_tensor * ids = dst->src[2];
+    if (!ids || ids->type != GGML_TYPE_I32 || ids->nb[0] != sizeof(int32_t) || ids->nb[1] % sizeof(int32_t) != 0) {
+        return false;
+    }
+
+    // IQ1_M MMVQ indexes experts in whole blocks. The sorted path addresses each expert in bytes.
+    const ggml_tensor * src0 = dst->src[0];
+    return src0->type != GGML_TYPE_IQ1_M || dst->ne[2] > MMVQ_MAX_BATCH_SIZE ||
+           ((src0->ne[2] == 1 || src0->nb[2] % sizeof(block_iq1_m) == 0) && !ggml_cuda_bad_padding_clear(src0));
+}
+
 static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor) {
     ggml_tensor *       src0 = tensor->src[0];
     ggml_tensor *       src1 = tensor->src[1];
@@ -3394,7 +3428,7 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor) {
         return false;
     }
 
-    if (tensor->op == GGML_OP_MUL_MAT_ID && dst->ne[2] != 1) {
+    if (tensor->op == GGML_OP_MUL_MAT_ID && (dst->ne[2] != 1 || !ggml_cuda_mul_mat_id_layout_supported(tensor))) {
         return false;
     }
 
@@ -3407,9 +3441,7 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     ggml_tensor *       src1 = tensor->src[1];
     const ggml_tensor * dst  = tensor;
 
-    const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
-                                   ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) &&
-                                   src0->view_src;
+    const bool bad_padding_clear = ggml_cuda_bad_padding_clear(src0);
 
     bool use_mul_mat_vec_q = ggml_is_quantized(src0->type) && !bad_padding_clear && src1->type == GGML_TYPE_F32 &&
                              dst->type == GGML_TYPE_F32 && src1->ne[1] <= MMVQ_MAX_BATCH_SIZE;
@@ -3428,7 +3460,7 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
         return false;
     }
 
-    if (tensor->op == GGML_OP_MUL_MAT_ID && dst->ne[2] != 1) {
+    if (tensor->op == GGML_OP_MUL_MAT_ID && (dst->ne[2] != 1 || !ggml_cuda_mul_mat_id_layout_supported(tensor))) {
         return false;
     }
 
@@ -3455,6 +3487,7 @@ enum ggml_cuda_mul_mat_kernel {
     GGML_CUDA_MUL_MAT_VEC_Q4K_Q8K,
     GGML_CUDA_MUL_MAT_VEC_Q,
     GGML_CUDA_MUL_MAT_Q,
+    GGML_CUDA_MUL_MAT_F_IQ1_M,
     GGML_CUDA_MUL_MAT_BATCHED_CUBLAS,
     GGML_CUDA_MUL_MAT_OP_VEC_F,
     GGML_CUDA_MUL_MAT_OP_VEC_Q,
@@ -3484,11 +3517,7 @@ static ggml_cuda_mul_mat_kernel ggml_cuda_mul_mat_select(
         const ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
     const bool split = src0->buffer && ggml_backend_buft_is_cuda_split(src0->buffer->buft);
 
-    // If src0 is a temporary compute buffer it may have some padding that needs to be cleared for mul_mat_vec_q or mul_mat_q.
-    // But if src0 is also a view of another tensor then this cannot be done safely because it may overwrite valid tensor data.
-    // Therefore, in such cases use cuBLAS.
-    const bool bad_padding_clear = src0->buffer && ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE
-        && ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) && src0->view_src;
+    const bool bad_padding_clear = ggml_cuda_bad_padding_clear(src0);
 
     bool use_mul_mat_vec_f = (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16)
         && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32;
@@ -3565,6 +3594,8 @@ static ggml_cuda_mul_mat_kernel ggml_cuda_mul_mat_select(
         return GGML_CUDA_MUL_MAT_VEC_Q;
     } else if (!split && batch_fits_mmq && use_mul_mat_q) {
         return GGML_CUDA_MUL_MAT_Q;
+    } else if (!split && ggml_cuda_should_use_mmf_iq1m(src0, src1, nullptr, dst, cc, src1->ne[1], /*mul_mat_id=*/false)) {
+        return GGML_CUDA_MUL_MAT_F_IQ1_M;
     } else if (!split && (use_batched_cublas_f16 || use_batched_cublas_bf16 || use_batched_cublas_f32)
         && !ggml_is_transposed(src0) && !ggml_is_transposed(src1) && src1->ne[2]*src1->ne[3] > 1) {
         // general KQ + KQV multi-batch without FlashAttention
@@ -3601,6 +3632,9 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
             break;
         case GGML_CUDA_MUL_MAT_Q:
             ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst);
+            break;
+        case GGML_CUDA_MUL_MAT_F_IQ1_M:
+            ggml_cuda_mul_mat_f_iq1m(ctx, src0, src1, nullptr, dst);
             break;
         case GGML_CUDA_MUL_MAT_BATCHED_CUBLAS:
             ggml_cuda_mul_mat_batched_cublas(ctx, src0, src1, dst);
@@ -3736,6 +3770,8 @@ static size_t ggml_cuda_mul_mat_pool_size(
             return ggml_cuda_mul_mat_vec_q_pool_size(src1);
         case GGML_CUDA_MUL_MAT_Q:
             return ggml_cuda_mul_mat_q_pool_size(src0, src1, nullptr, dst);
+        case GGML_CUDA_MUL_MAT_F_IQ1_M:
+            return ggml_cuda_mul_mat_f_iq1m_pool_size(src0, src1, nullptr, dst);
         case GGML_CUDA_MUL_MAT_BATCHED_CUBLAS:
             return ggml_cuda_mul_mat_batched_cublas_pool_size(src0, src1, dst);
         case GGML_CUDA_MUL_MAT_OP_VEC_F:
@@ -3771,7 +3807,7 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
 
     // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
-    if (mmid_f32_io) {
+    if (mmid_f32_io && ggml_cuda_mul_mat_id_layout_supported(dst)) {
         static_assert(MMVQ_MAX_BATCH_SIZE == MMVF_MAX_BATCH_SIZE);
         if (ne2 <= MMVQ_MAX_BATCH_SIZE) {
             if (ggml_is_quantized(src0->type)) {
@@ -3789,6 +3825,11 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
         if (ggml_cuda_should_use_mmq_for_op(src0, dst, cc, ne12, /*n_experts=*/ne02)) {
             ggml_cuda_mul_mat_q(ctx, src0, src1, ids, dst);
+            return;
+        }
+
+        if (ggml_cuda_should_use_mmf_iq1m(src0, src1, ids, dst, cc, ne12, /*mul_mat_id=*/true)) {
+            ggml_cuda_mul_mat_f_iq1m(ctx, src0, src1, ids, dst);
             return;
         }
 
@@ -3929,7 +3970,7 @@ static size_t ggml_cuda_mul_mat_id_pool_size(const ggml_backend_cuda_context & c
 
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
 
-    if (src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+    if (src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && ggml_cuda_mul_mat_id_layout_supported(dst)) {
         if (ne2 <= MMVQ_MAX_BATCH_SIZE) {
             if (ggml_is_quantized(src0->type)) {
                 if (ne2 <= get_mmvq_mmid_max_batch(src0->type, cc)) {
@@ -3941,6 +3982,9 @@ static size_t ggml_cuda_mul_mat_id_pool_size(const ggml_backend_cuda_context & c
         }
         if (ggml_cuda_should_use_mmq_for_op(src0, dst, cc, ne12, /*n_experts=*/ne02)) {
             return ggml_cuda_mul_mat_q_pool_size(src0, src1, ids, dst);
+        }
+        if (ggml_cuda_should_use_mmf_iq1m(src0, src1, ids, dst, cc, ne12, /*mul_mat_id=*/true)) {
+            return ggml_cuda_mul_mat_f_iq1m_pool_size(src0, src1, ids, dst);
         }
         if (ggml_cuda_should_use_mmf(src0->type, cc, WARP_SIZE, src0->ne, src0->nb, src1->ne[2], /*mul_mat_id=*/true)) {
             const int64_t ne_get_rows = ne12*ids->ne[0];
@@ -3960,38 +4004,79 @@ static size_t ggml_cuda_mul_mat_id_pool_size(const ggml_backend_cuda_context & c
         ggml_cuda_pool_alloc_size(ne2*n_expert_used*ne0*sizeof(float));
 
     ggml_tensor src0_slice = *src0;
-    src0_slice.ne[2] = 1;
-    src0_slice.nb[3] = src0_slice.nb[2];
+    src0_slice.ne[2]    = 1;
+    src0_slice.nb[3]    = src0_slice.nb[2];
+    src0_slice.op       = GGML_OP_VIEW;
+    src0_slice.view_src = dst->src[0];
 
     ggml_tensor src1_slice;
     memset(&src1_slice, 0, sizeof(src1_slice));
     src1_slice.buffer = src1->buffer;
     src1_slice.type   = type_src1_sorted;
     src1_slice.ne[0]  = ne10;
-    src1_slice.ne[1]  = ne12;
     src1_slice.ne[2]  = 1;
     src1_slice.ne[3]  = 1;
     src1_slice.nb[0]  = ggml_type_size(type_src1_sorted);
     src1_slice.nb[1]  = src1_slice.ne[0] * src1_slice.nb[0];
-    src1_slice.nb[2]  = src1_slice.ne[1] * src1_slice.nb[1];
-    src1_slice.nb[3]  = src1_slice.ne[2] * src1_slice.nb[2];
 
     ggml_tensor dst_slice;
     memset(&dst_slice, 0, sizeof(dst_slice));
     dst_slice.buffer = dst->buffer;
     dst_slice.type   = GGML_TYPE_F32;
     dst_slice.ne[0]  = ne0;
-    dst_slice.ne[1]  = ne12;
     dst_slice.ne[2]  = 1;
     dst_slice.ne[3]  = 1;
     dst_slice.nb[0]  = sizeof(float);
     dst_slice.nb[1]  = dst_slice.ne[0] * dst_slice.nb[0];
-    dst_slice.nb[2]  = dst_slice.ne[1] * dst_slice.nb[1];
-    dst_slice.nb[3]  = dst_slice.ne[2] * dst_slice.nb[2];
     dst_slice.op     = GGML_OP_MUL_MAT;
     memcpy(dst_slice.op_params, dst->op_params, sizeof(dst_slice.op_params));
 
-    return size + ggml_cuda_mul_mat_pool_size(ctx, &src0_slice, &src1_slice, &dst_slice, needs_cublas);
+    auto eval_slice_pool = [&](int64_t n_used) -> size_t {
+        if (n_used <= 0) {
+            return 0;
+        }
+        src1_slice.ne[1] = n_used;
+        src1_slice.nb[2] = src1_slice.ne[1] * src1_slice.nb[1];
+        src1_slice.nb[3] = src1_slice.ne[2] * src1_slice.nb[2];
+
+        dst_slice.ne[1]  = n_used;
+        dst_slice.nb[2]  = dst_slice.ne[1] * dst_slice.nb[1];
+        dst_slice.nb[3]  = dst_slice.ne[2] * dst_slice.nb[2];
+
+        return ggml_cuda_mul_mat_pool_size(ctx, &src0_slice, &src1_slice, &dst_slice, needs_cublas);
+    };
+
+    // Per-expert dispatch uses each expert's actual token count 1..ne12, and dense scratch can be
+    // nonmonotonic across kernel transitions (e.g. MMVQ at n <= 8, fused IQ1_M Split-K at 9..128, BLAS).
+    size_t slice_peak = eval_slice_pool(ne12);
+    if (ne12 > 1) {
+        slice_peak = std::max(slice_peak, eval_slice_pool(1));
+        if (ne12 > MMVQ_MAX_BATCH_SIZE) {
+            slice_peak = std::max(slice_peak, eval_slice_pool(MMVQ_MAX_BATCH_SIZE));
+        }
+        if (src0->type == GGML_TYPE_IQ1_M) {
+            const int64_t n_fused_max = std::min<int64_t>(ne12, 128);
+            for (int64_t n_used = MMVQ_MAX_BATCH_SIZE + 1; n_used <= n_fused_max; ++n_used) {
+                slice_peak = std::max(slice_peak, eval_slice_pool(n_used));
+            }
+            if (ne12 > MMVQ_MAX_BATCH_SIZE && ne02 > 1 && nb02 % sizeof(uint32_t) != 0) {
+                // Non-zero expert slices with unaligned nb02 fall back from fused IQ1_M to BLAS.
+                src1_slice.ne[1] = ne12;
+                src1_slice.nb[2] = src1_slice.ne[1] * src1_slice.nb[1];
+                src1_slice.nb[3] = src1_slice.ne[2] * src1_slice.nb[2];
+                dst_slice.ne[1]  = ne12;
+                dst_slice.nb[2]  = dst_slice.ne[1] * dst_slice.nb[1];
+                dst_slice.nb[3]  = dst_slice.ne[2] * dst_slice.nb[2];
+                if (needs_cublas) {
+                    *needs_cublas = true;
+                }
+                slice_peak = std::max(slice_peak,
+                    ggml_cuda_op_mul_mat_pool_size(&src0_slice, &src1_slice, &dst_slice, GGML_CUDA_MUL_MAT_OP_CUBLAS));
+            }
+        }
+    }
+
+    return size + slice_peak;
 }
 
 static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
@@ -4755,7 +4840,8 @@ static bool ggml_cuda_graph_check_compability(const ggml_cgraph * cgraph, int de
         // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
         if (node->op == GGML_OP_MUL_MAT_ID) {
             const int mmvq_mmid_max = get_mmvq_mmid_max_batch(node->src[0]->type, cc);
-            if (!ggml_is_quantized(node->src[0]->type) || node->ne[2] > mmvq_mmid_max) {
+            if (!ggml_is_quantized(node->src[0]->type) || node->ne[2] > mmvq_mmid_max ||
+                !ggml_cuda_mul_mat_id_layout_supported(node)) {
                 // under these conditions, the mul_mat_id operation will need to synchronize the stream, so we cannot use CUDA graphs
                 // TODO: figure out a way to enable for larger batch sizes, without hurting performance
                 // ref: https://github.com/ggml-org/llama.cpp/pull/18958
@@ -4897,10 +4983,7 @@ static bool ggml_cuda_match_mul_mat_id_reduce(
     if (ggml_cuda_buffer_is_split(src0->buffer) || ggml_cuda_buffer_is_split(src1->buffer)) {
         return false;
     }
-    if (src0->buffer &&
-        ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
-        ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) &&
-        src0->view_src != nullptr) {
+    if (ggml_cuda_bad_padding_clear(src0)) {
         return false;
     }
     const int mmid_max = get_mmvq_mmid_max_batch(src0->type, cc);
