@@ -1107,6 +1107,101 @@ public:
     server_response queue_results;
     mutable std::atomic<unsigned> preparing_messages{0};
 
+    // Lock-free diagnostic breadcrumb updated by the main inference loop and read by HTTP
+    // stream workers only when a stream stalls past sse_ping_interval. Strictly numeric/enum
+    // metadata (never prompt or completion text).
+    enum server_loop_phase : int32_t {
+        SERVER_LOOP_PHASE_IDLE         = 0,
+        SERVER_LOOP_PHASE_UPDATE_SLOTS = 1,
+        SERVER_LOOP_PHASE_DECODE       = 2,
+        SERVER_LOOP_PHASE_SAMPLE       = 3,
+    };
+
+    static const char * server_loop_phase_name(int32_t phase) noexcept {
+        switch (phase) {
+            case SERVER_LOOP_PHASE_IDLE:         return "idle";
+            case SERVER_LOOP_PHASE_UPDATE_SLOTS: return "update_slots";
+            case SERVER_LOOP_PHASE_DECODE:       return "decode";
+            case SERVER_LOOP_PHASE_SAMPLE:       return "sample";
+            default:                             return "unknown";
+        }
+    }
+
+    struct server_loop_diag {
+        std::atomic<int32_t>  phase             { SERVER_LOOP_PHASE_IDLE };
+        std::atomic<int64_t>  phase_since_ms    { 0 };
+        std::atomic<int32_t>  active_task_id    { -1 };
+        std::atomic<int32_t>  active_slot_id    { -1 };
+        std::atomic<int32_t>  active_slot_state { 0 };
+        std::atomic<int32_t>  batch_n_tokens    { 0 };
+        std::atomic<int32_t>  n_decoded         { 0 };
+        std::atomic<int32_t>  n_prompt_tokens   { 0 };
+        std::atomic<uint64_t> decode_calls      { 0 };
+        std::atomic<int64_t>  last_decode_ms    { 0 };
+
+        void set_phase(server_loop_phase p, int64_t now_ms) noexcept {
+            phase.store(int32_t(p), std::memory_order_relaxed);
+            phase_since_ms.store(now_ms, std::memory_order_relaxed);
+        }
+
+        // Mirrors server_slot::collect_usage(): a reused slot keeps the previous task's
+        // n_decoded until its current prompt finishes, so report 0 during prompt prefill.
+        void snapshot_slot(const server_slot * primary, int32_t n_batch_tokens) noexcept {
+            const bool decoding = primary &&
+                (primary->state == SLOT_STATE_DONE_PROMPT || primary->state == SLOT_STATE_GENERATING);
+            active_task_id.store(primary && primary->task ? primary->task->id : -1, std::memory_order_relaxed);
+            active_slot_id.store(primary ? primary->id : -1, std::memory_order_relaxed);
+            active_slot_state.store(primary ? int32_t(primary->state) : 0, std::memory_order_relaxed);
+            batch_n_tokens.store(n_batch_tokens, std::memory_order_relaxed);
+            n_decoded.store(decoding ? primary->n_decoded : 0, std::memory_order_relaxed);
+            n_prompt_tokens.store(primary ? primary->n_prompt_tokens_processed : 0, std::memory_order_relaxed);
+        }
+
+        server_loop_diag_snapshot read_snapshot() const noexcept {
+            server_loop_diag_snapshot out;
+            out.phase             = phase.load(std::memory_order_relaxed);
+            out.phase_since_ms    = phase_since_ms.load(std::memory_order_relaxed);
+            out.active_task_id    = active_task_id.load(std::memory_order_relaxed);
+            out.active_slot_id    = active_slot_id.load(std::memory_order_relaxed);
+            out.active_slot_state = active_slot_state.load(std::memory_order_relaxed);
+            out.batch_n_tokens    = batch_n_tokens.load(std::memory_order_relaxed);
+            out.n_decoded         = n_decoded.load(std::memory_order_relaxed);
+            out.n_prompt_tokens   = n_prompt_tokens.load(std::memory_order_relaxed);
+            out.decode_calls      = decode_calls.load(std::memory_order_relaxed);
+            out.last_decode_ms    = last_decode_ms.load(std::memory_order_relaxed);
+            return out;
+        }
+    };
+
+    struct scoped_loop_phase {
+        server_loop_diag & diag;
+        server_loop_phase  restore;
+        scoped_loop_phase(server_loop_diag & d, server_loop_phase next, server_loop_phase back) noexcept
+            : diag(d), restore(back) {
+            diag.set_phase(next, ggml_time_ms());
+        }
+        ~scoped_loop_phase() {
+            diag.set_phase(restore, ggml_time_ms());
+        }
+    };
+
+    server_loop_diag loop_diag;
+
+    int run_tracked_decode(llama_context * decode_ctx, const llama_batch & bv, const server_slot * primary) {
+        loop_diag.snapshot_slot(primary, bv.n_tokens);
+        loop_diag.decode_calls.fetch_add(1, std::memory_order_relaxed);
+        loop_diag.set_phase(SERVER_LOOP_PHASE_DECODE, ggml_time_ms());
+        struct scoped_decode_done {
+            server_loop_diag & diag;
+            ~scoped_decode_done() {
+                const int64_t done_ms = ggml_time_ms();
+                diag.last_decode_ms.store(done_ms, std::memory_order_relaxed);
+                diag.set_phase(SERVER_LOOP_PHASE_UPDATE_SLOTS, done_ms);
+            }
+        } done_guard{ loop_diag };
+        return llama_decode(decode_ctx, bv);
+    }
+
     // note: chat_params must not be refreshed upon existing sleeping state
     server_chat_params chat_params;
     server_adaptive_sessions adaptive_sessions;
@@ -3463,7 +3558,7 @@ private:
             common_batch_add(
                 replay_batch, replay[i], pos0 + (llama_pos) i, { slot.id }, false);
 
-            const int ret = llama_decode(slot.ctx, replay_batch);
+            const int ret = run_tracked_decode(slot.ctx, replay_batch, &slot);
             metrics.on_decoded(slots);
             if (ret != 0) {
                 SLT_ERR(slot,
@@ -4114,6 +4209,14 @@ private:
                 return;
             }
         }
+
+        loop_diag.set_phase(SERVER_LOOP_PHASE_UPDATE_SLOTS, ggml_time_ms());
+        struct scoped_loop_phase_idle {
+            server_loop_diag & diag;
+            ~scoped_loop_phase_idle() {
+                diag.set_phase(SERVER_LOOP_PHASE_IDLE, ggml_time_ms());
+            }
+        } loop_phase_guard{ loop_diag };
 
         {
             SRV_DBG("%s", "posting NEXT_RESPONSE\n");
@@ -5422,7 +5525,10 @@ private:
             const int32_t n_reused_before = track_graph_reuse ? llama_perf_context(ctx).n_reused : 0;
             const uint64_t captures_before = track_graph_reuse ? llama_ssd_backend_graph_captures(ctx) : 0;
             const uint32_t previous_ubatch = llama_n_ubatch(ctx);
-            const int ret = decode_cancel.check() ? 2 : llama_decode(ctx, batch_view);
+            const server_slot * primary = !decode_cancel.batch_slots.empty() ? decode_cancel.batch_slots.front() : nullptr;
+            const int ret = decode_cancel.check()
+                ? 2
+                : run_tracked_decode(ctx, batch_view, primary);
             decode_cancel.end();
             if (eval_guard.active) {
                 llama_set_eval_callback(ctx, eval_guard.prev_cb, eval_guard.prev_data);
@@ -5729,17 +5835,23 @@ private:
                 const int tok_idx = slot.i_batch - i;
 
                 llama_token id = LLAMA_TOKEN_NULL;
-                try {
-                    id = common_sampler_sample(slot.smpl.get(), slot.ctx, tok_idx);
-                } catch (const std::exception & e) {
-                    SLT_ERR(slot, "sampling failed: %s\n", e.what());
-                    send_error(slot, e.what(), ERROR_TYPE_SERVER);
-                    slot.release();
+                {
+                    loop_diag.snapshot_slot(&slot, batch_view.n_tokens);
+                    scoped_loop_phase sample_guard(loop_diag, SERVER_LOOP_PHASE_SAMPLE, SERVER_LOOP_PHASE_UPDATE_SLOTS);
+                    try {
+                        id = common_sampler_sample(slot.smpl.get(), slot.ctx, tok_idx);
+                    } catch (const std::exception & e) {
+                        // Error reporting and slot release run before the sample guard unwinds.
+                        loop_diag.set_phase(SERVER_LOOP_PHASE_UPDATE_SLOTS, ggml_time_ms());
+                        SLT_ERR(slot, "sampling failed: %s\n", e.what());
+                        send_error(slot, e.what(), ERROR_TYPE_SERVER);
+                        slot.release();
+                        slot.i_batch = -1;
+                        continue;
+                    }
                     slot.i_batch = -1;
-                    continue;
+                    common_sampler_accept(slot.smpl.get(), id, true);
                 }
-                slot.i_batch = -1;
-                common_sampler_accept(slot.smpl.get(), id, true);
                 if (!llama_vocab_is_eog(vocab, id)) {
                     if (const auto * prev = slot.prompt.tokens.get_tokens_if_text_only()) {
                         llama_ssd_prefetch_next_tokens(slot.ctx, prev->data(), prev->size(), &id, 1);
@@ -5836,37 +5948,41 @@ private:
                     v.spec_probs.reserve(slot.spec_i_batch.size());
                 }
 
-                for (size_t i = 0; i < slot.spec_i_batch.size(); ++i) {
-                    const int32_t i_batch = slot.spec_i_batch[i];
-                    const llama_token id = common_sampler_sample(slot.smpl.get(), slot.ctx, i_batch);
-                    common_sampler_accept(slot.smpl.get(), id, true);
-                    v.accepted.push_back(id);
-                    if (v.spec_audit) {
-                        if (const float * logits = llama_get_logits_ith(slot.ctx, i_batch)) {
-                            int32_t best = 0;
-                            float best_v = logits[0];
-                            for (int32_t tok = 1; tok < n_vocab; ++tok) {
-                                if (logits[tok] > best_v) {
-                                    best_v = logits[tok];
-                                    best = tok;
+                {
+                    loop_diag.snapshot_slot(&slot, batch_view.n_tokens);
+                    scoped_loop_phase sample_guard(loop_diag, SERVER_LOOP_PHASE_SAMPLE, SERVER_LOOP_PHASE_UPDATE_SLOTS);
+                    for (size_t i = 0; i < slot.spec_i_batch.size(); ++i) {
+                        const int32_t i_batch = slot.spec_i_batch[i];
+                        const llama_token id = common_sampler_sample(slot.smpl.get(), slot.ctx, i_batch);
+                        common_sampler_accept(slot.smpl.get(), id, true);
+                        v.accepted.push_back(id);
+                        if (v.spec_audit) {
+                            if (const float * logits = llama_get_logits_ith(slot.ctx, i_batch)) {
+                                int32_t best = 0;
+                                float best_v = logits[0];
+                                for (int32_t tok = 1; tok < n_vocab; ++tok) {
+                                    if (logits[tok] > best_v) {
+                                        best_v = logits[tok];
+                                        best = tok;
+                                    }
                                 }
+                                verifier_argmax.push_back((llama_token) best);
+                            } else {
+                                verifier_argmax.push_back(LLAMA_TOKEN_NULL);
                             }
-                            verifier_argmax.push_back((llama_token) best);
-                        } else {
-                            verifier_argmax.push_back(LLAMA_TOKEN_NULL);
                         }
-                    }
-                    if (spec_with_probs) {
-                        completion_token_output row;
-                        row.tok = id;
-                        row.prob = 1.0f;
-                        populate_token_probs(slot, row, slot.task->params.post_sampling_probs, params_base.special,
-                                i_batch);
-                        v.spec_probs.push_back(std::move(row));
-                    }
-                    const bool stop_eog = !slot.task->params.sampling.ignore_eos && vocab != nullptr;
-                    if ((stop_eog && llama_vocab_is_eog(vocab, id)) || i == v.n_draft || slot.spec_draft[i] != id) {
-                        break;
+                        if (spec_with_probs) {
+                            completion_token_output row;
+                            row.tok = id;
+                            row.prob = 1.0f;
+                            populate_token_probs(slot, row, slot.task->params.post_sampling_probs, params_base.special,
+                                    i_batch);
+                            v.spec_probs.push_back(std::move(row));
+                        }
+                        const bool stop_eog = !slot.task->params.sampling.ignore_eos && vocab != nullptr;
+                        if ((stop_eog && llama_vocab_is_eog(vocab, id)) || i == v.n_draft || slot.spec_draft[i] != id) {
+                            break;
+                        }
                     }
                 }
                 slot.spec_i_batch.clear();
@@ -6152,6 +6268,10 @@ server_context_meta server_context::get_meta() const {
 
 
 
+server_loop_diag_snapshot server_context::get_loop_diag_snapshot() const {
+    return impl->loop_diag.read_snapshot();
+}
+
 // generator-like API for HTTP response generation
 // may have bypass_sleep = true if the task does not use ctx_server
 struct server_res_generator : server_http_res {
@@ -6429,7 +6549,20 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         }
         res->status = 200;
         res->content_type = "text/event-stream";
-        res->next = [res_this = res.get(), res_type, sse_ping_interval = params.sse_ping_interval, &req](std::string & output) -> bool {
+        struct stream_ping_state {
+            int64_t last_emit_ms    = 0;
+            int64_t silent_since_ms = 0;
+            size_t  empty_chunks    = 0;
+            size_t  stall_timeouts  = 0;
+            int     task_id         = -1;
+            int64_t last_n_decoded  = 0;
+            bool    silent_logged   = false;
+        };
+        auto ping_state = std::make_shared<stream_ping_state>();
+        ping_state->last_emit_ms = ggml_time_ms();
+        ping_state->task_id = first_result->id;
+        res->next = [res_this = res.get(), res_type, sse_ping_interval = params.sse_ping_interval,
+                     loop_diag = &ctx_server.loop_diag, ping_state, &req](std::string & output) -> bool {
             static auto format_error = [](task_response_type res_type, const json & res_json) {
                 if (res_type == TASK_RESPONSE_TYPE_ANTHROPIC) {
                     return format_anthropic_sse({
@@ -6439,6 +6572,11 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                 } else {
                     return format_oai_sse(json {{ "error", res_json }});
                 }
+            };
+            static auto format_sse_ping = [](task_response_type res_type) -> std::string {
+                return res_type == TASK_RESPONSE_TYPE_ANTHROPIC
+                    ? "event: ping\ndata: {\"type\":\"ping\"}\n\n"
+                    : ":\n\n";
             };
 
             try {
@@ -6452,6 +6590,11 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     // flush the first chunk
                     output = std::move(res_this->data);
                     res_this->data.clear();
+                    ping_state->last_emit_ms = ggml_time_ms();
+                    ping_state->silent_since_ms = 0;
+                    ping_state->empty_chunks = 0;
+                    ping_state->stall_timeouts = 0;
+                    ping_state->silent_logged = false;
                     return true;
                 }
 
@@ -6477,22 +6620,43 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     return false; // no more data, terminate
                 }
 
-                // Receive subsequent results, yielding to an SSE ping on an idle stream.
+                // Receive subsequent results, yielding to an SSE ping when no wire bytes have been
+                // emitted for sse_ping_interval seconds (preserving the deadline across empty chunks).
                 bool timeout = false;
-                const int64_t start_time = ggml_time_ms();
                 auto result = rd.next([&]() {
                     if (req.should_stop()) {
                         return true;
                     }
                     timeout = sse_ping_interval > 0 &&
-                        ggml_time_ms() - start_time >= int64_t(sse_ping_interval) * 1000;
+                        ggml_time_ms() - ping_state->last_emit_ms >= int64_t(sse_ping_interval) * 1000;
                     return timeout;
                 });
 
                 if (timeout) {
-                    output = res_type == TASK_RESPONSE_TYPE_ANTHROPIC
-                        ? "event: ping\ndata: {\"type\":\"ping\"}\n\n"
-                        : ":\n\n";
+                    const int64_t now_ms = ggml_time_ms();
+                    const int64_t wait_ms = std::max<int64_t>(0, now_ms - ping_state->last_emit_ms);
+                    ping_state->last_emit_ms = now_ms;
+                    ++ping_state->stall_timeouts;
+                    const int32_t phase = loop_diag->phase.load(std::memory_order_relaxed);
+                    const int64_t phase_since = loop_diag->phase_since_ms.load(std::memory_order_relaxed);
+                    const int64_t last_dec = loop_diag->last_decode_ms.load(std::memory_order_relaxed);
+                    SRV_WRN("[srv_stream_stall] task=%d res_type=%d stall_timeouts=%zu wait_ms=%lld "
+                            "empty_chunks=%zu loop_phase=%s phase_ms=%lld active_task=%d slot=%d slot_state=%d "
+                            "batch_tokens=%d n_decoded=%d n_prompt=%d decode_calls=%llu last_decode_ago_ms=%lld\n",
+                            ping_state->task_id, int(res_type),
+                            ping_state->stall_timeouts, (long long) wait_ms,
+                            ping_state->empty_chunks,
+                            server_context_impl::server_loop_phase_name(phase),
+                            (long long) (phase_since > 0 ? std::max<int64_t>(0, now_ms - phase_since) : -1),
+                            loop_diag->active_task_id.load(std::memory_order_relaxed),
+                            loop_diag->active_slot_id.load(std::memory_order_relaxed),
+                            loop_diag->active_slot_state.load(std::memory_order_relaxed),
+                            loop_diag->batch_n_tokens.load(std::memory_order_relaxed),
+                            loop_diag->n_decoded.load(std::memory_order_relaxed),
+                            loop_diag->n_prompt_tokens.load(std::memory_order_relaxed),
+                            (unsigned long long) loop_diag->decode_calls.load(std::memory_order_relaxed),
+                            (long long) (last_dec > 0 ? std::max<int64_t>(0, now_ms - last_dec) : -1));
+                    output = format_sse_ping(res_type);
                     return true;
                 }
 
@@ -6514,10 +6678,15 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     SRV_DBG("%s", "error received during streaming, terminating stream\n");
                     return false; // terminate on error
                 } else {
-                    GGML_ASSERT(
-                        dynamic_cast<server_task_result_cmpl_partial*>(result.get()) != nullptr
-                        || dynamic_cast<server_task_result_cmpl_final*>(result.get()) != nullptr
-                    );
+                    auto * partial = dynamic_cast<server_task_result_cmpl_partial*>(result.get());
+                    auto * final_r = dynamic_cast<server_task_result_cmpl_final*>(result.get());
+                    GGML_ASSERT(partial != nullptr || final_r != nullptr);
+                    ping_state->task_id = result->id;
+                    if (partial) {
+                        ping_state->last_n_decoded = partial->n_decoded;
+                    } else if (final_r) {
+                        ping_state->last_n_decoded = final_r->n_decoded;
+                    }
                     json res_json = result->to_json();
                     if (res_json == nullptr) {
                         output.clear(); // another slot began within this request
@@ -6527,6 +6696,44 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                         output = format_oai_resp_sse(res_json);
                     } else {
                         output = format_oai_sse(res_json);
+                    }
+
+                    const int64_t now_ms = ggml_time_ms();
+                    if (!output.empty()) {
+                        if (ping_state->silent_logged && ping_state->silent_since_ms > 0) {
+                            SRV_INF("[srv_stream_silent] recovered task=%d empty_chunks=%zu silent_ms=%lld n_decoded=%lld\n",
+                                    ping_state->task_id, ping_state->empty_chunks,
+                                    (long long) std::max<int64_t>(0, now_ms - ping_state->silent_since_ms),
+                                    (long long) ping_state->last_n_decoded);
+                        }
+                        ping_state->last_emit_ms = now_ms;
+                        ping_state->silent_since_ms = 0;
+                        ping_state->empty_chunks = 0;
+                        ping_state->stall_timeouts = 0;
+                        ping_state->silent_logged = false;
+                    } else {
+                        if (ping_state->empty_chunks == 0) {
+                            ping_state->silent_since_ms = now_ms;
+                        }
+                        ++ping_state->empty_chunks;
+                        if (sse_ping_interval > 0 &&
+                                now_ms - ping_state->last_emit_ms >= int64_t(sse_ping_interval) * 1000) {
+                            const int64_t silent_ms = std::max<int64_t>(0, now_ms - ping_state->silent_since_ms);
+                            ping_state->last_emit_ms = now_ms;
+                            ping_state->silent_logged = true;
+                            int chat_format = -1;
+                            int reasoning_format = -1;
+                            if (!rd.states.empty()) {
+                                chat_format = int(rd.states[0].chat_parser_params.format);
+                                reasoning_format = int(rd.states[0].chat_parser_params.reasoning_format);
+                            }
+                            SRV_WRN("[srv_stream_silent] task=%d res_type=%d chat_format=%d reasoning_format=%d "
+                                    "empty_chunks=%zu silent_ms=%lld n_decoded=%lld\n",
+                                    ping_state->task_id, int(res_type), chat_format, reasoning_format,
+                                    ping_state->empty_chunks, (long long) silent_ms,
+                                    (long long) ping_state->last_n_decoded);
+                            output = format_sse_ping(res_type);
+                        }
                     }
                 }
 
