@@ -7,6 +7,7 @@
 //   6. Prefill seeding (seed_routes, seed_host, seed_wait, phase_complete -> decode hits)
 //   7. Load-time preload (reserve, preload_slots, preload) and mixed-format size classes
 #include "ggml-backend.h"
+#include "ggml-backend-impl.h"
 #include "ggml-quants.h"
 #include "gpu/provider.h"
 #include "testing/tier.h"
@@ -2359,6 +2360,200 @@ int main() {
             fail("phase_complete(decode) did not release Vulkan prefill buffers");
         }
         std::printf("  PASS multi_chunk_prefill_retains_buffers_with_empty_decode_blocks\n");
+    }
+
+    // ---- Test 15: reserve_pass reports structured failure when Vulkan graph_reserve scratch fails ----
+    {
+        using set_limit_fn = void (*)(size_t);
+        ggml_backend_reg_t vk_reg = ggml_backend_dev_backend_reg(device);
+        auto set_limit = vk_reg
+            ? reinterpret_cast<set_limit_fn>(ggml_backend_reg_get_proc_address(vk_reg, "ggml_vk_test_set_prealloc_limit"))
+            : nullptr;
+        if (set_limit) {
+            struct limit_guard {
+                set_limit_fn fn;
+                ~limit_guard() { fn(0); }
+            } lguard{ set_limit };
+
+            void * stier = provider->testing->create(UINT64_MAX, &opts, err, sizeof(err));
+            if (!stier) { fail(err); }
+            if (provider->api->declare(stier, &layout.c, err, sizeof(err))) { fail(err); }
+            if (provider->api->begin(stier, 1, 0, 0, err, sizeof(err))) { fail(err); }
+
+            // Tight 1-byte simulated scratch budget must fail reserve_pass cleanly with structured
+            // SSD_RESERVE_FAIL_RESOURCE instead of passing reserve and aborting inside graph_compute.
+            set_limit(1);
+            const int rc = provider->elastic->reserve_pass(stier, 8, err, sizeof(err));
+            ssd_reserve_failure fail_info = {};
+            provider->elastic->last_pass_failure(stier, &fail_info);
+            set_limit(0);
+            if (rc == 0) {
+                provider->api->destroy(stier);
+                fail("reserve_pass succeeded despite 1-byte Vulkan scratch prealloc limit");
+            }
+            if (fail_info.cause != SSD_RESERVE_FAIL_RESOURCE) {
+                provider->api->destroy(stier);
+                fail("reserve_pass scratch failure did not report SSD_RESERVE_FAIL_RESOURCE");
+            }
+            // Once scratch budget is restored, reserve_pass must recover cleanly.
+            if (provider->elastic->reserve_pass(stier, 8, err, sizeof(err))) {
+                provider->api->destroy(stier);
+                fail(err);
+            }
+            provider->api->destroy(stier);
+            std::printf("  PASS reserve_pass_graph_reserve_scratch_oom_recovery\n");
+        }
+
+        // 15b. Verify ggml_backend_vk_graph_reserve_bytes reports mandatory aligned scratch before
+        //      reservation and drops to 0 once satisfied, and that sweeping intermediate row counts
+        //      for max_rows=1024 covers smaller routed groups (e.g. n=64, 128, 255) without scratch growth.
+        using reserve_bytes_fn = bool (*)(ggml_backend_t, ggml_cgraph * const *, int, size_t *, bool *);
+        using get_prealloc_fn  = void (*)(ggml_backend_t, size_t *, size_t *, size_t *, size_t *);
+        using pool_hold_fn     = void (*)(ggml_backend_t, bool);
+        using max_flops_fn     = uint64_t (*)(ggml_backend_t);
+        auto get_reserve_bytes = vk_reg
+            ? reinterpret_cast<reserve_bytes_fn>(ggml_backend_reg_get_proc_address(vk_reg, "ggml_backend_vk_graph_reserve_bytes"))
+            : nullptr;
+        auto get_prealloc = vk_reg
+            ? reinterpret_cast<get_prealloc_fn>(ggml_backend_reg_get_proc_address(vk_reg, "ggml_vk_test_get_prealloc_sizes"))
+            : nullptr;
+        auto set_pool_hold = vk_reg
+            ? reinterpret_cast<pool_hold_fn>(ggml_backend_reg_get_proc_address(vk_reg, "ggml_backend_pool_hold"))
+            : nullptr;
+        auto get_max_flops = vk_reg
+            ? reinterpret_cast<max_flops_fn>(ggml_backend_reg_get_proc_address(vk_reg, "ggml_backend_vk_max_flops_per_submit"))
+            : nullptr;
+        if (get_reserve_bytes && get_prealloc) {
+            ggml_backend_t vk_be = ggml_backend_dev_init(device, nullptr);
+            if (!vk_be) { fail("15b: failed to initialize Vulkan backend"); }
+            struct be_guard { ggml_backend_t b; ~be_guard() { ggml_backend_free(b); } } bguard{ vk_be };
+            if (set_pool_hold) { set_pool_hold(vk_be, true); }
+
+            auto build_f16_graph = [](const std::vector<int> & row_set, ggml_context *& out_ctx) -> ggml_cgraph * {
+                const size_t nodes = row_set.size() * 6 + 16;
+                const size_t bytes = ggml_tensor_overhead() * nodes + ggml_graph_overhead_custom(nodes, false);
+                ggml_init_params p{ bytes, nullptr, true };
+                out_ctx = ggml_init(p);
+                if (!out_ctx) { return nullptr; }
+                ggml_cgraph * g = ggml_new_graph_custom(out_ctx, nodes, false);
+                for (int r : row_set) {
+                    ggml_tensor * w = ggml_new_tensor_2d(out_ctx, GGML_TYPE_F16, 2048, 2048);
+                    ggml_tensor * x = ggml_new_tensor_2d(out_ctx, GGML_TYPE_F32, 2048, r);
+                    ggml_build_forward_expand(g, ggml_mul_mat(out_ctx, w, x));
+                }
+                return g;
+            };
+
+            // Match the production row-sweep schedule (1, 8, 255, multiples of 32 up to max_rows,
+            // plus max_flops_per_submit slice cutoff if inside [256, max_rows)).
+            std::vector<int> swept = { 1, 8, 255 };
+            for (int r = 32; r <= 1024; r += 32) { swept.push_back(r); }
+            if (get_max_flops) {
+                const uint64_t max_flops = get_max_flops(vk_be);
+                const uint64_t cut = max_flops / (uint64_t(2048) * uint64_t(2048));
+                if (cut >= 256 && cut < 1024) {
+                    swept.push_back(int(cut));
+                }
+            }
+            std::sort(swept.begin(), swept.end());
+            swept.erase(std::unique(swept.begin(), swept.end()), swept.end());
+            ggml_context * gctx = nullptr;
+            ggml_cgraph * g_swept = build_f16_graph(swept, gctx);
+            if (!g_swept) { fail("15b: failed to build swept graph"); }
+            struct cguard { ggml_context * c; ~cguard() { if (c) ggml_free(c); } } cg{ gctx };
+
+            size_t need_bytes = 0;
+            bool need_exact = false;
+            if (!get_reserve_bytes(vk_be, &g_swept, 1, &need_bytes, &need_exact)) {
+                fail("15b: ggml_backend_vk_graph_reserve_bytes rejected valid F16 2048x2048 graph");
+            }
+            if (need_bytes < 1024) {
+                fail("15b: ggml_backend_vk_graph_reserve_bytes reported < 1024 mandatory scratch bytes");
+            }
+            if (!vk_be->iface.graph_reserve(vk_be, &g_swept, 1)) {
+                fail("15b: graph_reserve failed on swept F16 2048x2048 graph");
+            }
+            size_t sx0 = 0, sy0 = 0, ssk0 = 0, srms0 = 0;
+            get_prealloc(vk_be, &sx0, &sy0, &ssk0, &srms0);
+            if (srms0 < 1024) {
+                fail("15b: graph_reserve did not allocate prealloc_add_rms_partials");
+            }
+            // Once already reserved, querying the same graph requires 0 additional device bytes.
+            size_t post_bytes = 12345;
+            bool post_exact = false;
+            if (!get_reserve_bytes(vk_be, &g_swept, 1, &post_bytes, &post_exact) ||
+                post_bytes != 0 || !post_exact) {
+                fail("15b: already-reserved graph should report 0 additional bytes with exact=true");
+            }
+            // Verify EVERY row count in [1, 1024] requires 0 additional scratch bytes after the
+            // swept 1024 reservation (covering all non-multiples of 32 and split-K/slice cutoffs).
+            for (int lo = 1; lo <= 1024; lo += 64) {
+                std::vector<int> chunk_rows;
+                for (int r = lo; r < lo + 64 && r <= 1024; ++r) { chunk_rows.push_back(r); }
+                ggml_context * sub_ctx = nullptr;
+                ggml_cgraph * g_sub = build_f16_graph(chunk_rows, sub_ctx);
+                if (!g_sub) { fail("15b: failed to build sub-group graph"); }
+                cguard sub_cg{ sub_ctx };
+                size_t extra_bytes = 1;
+                bool extra_exact = false;
+                if (!get_reserve_bytes(vk_be, &g_sub, 1, &extra_bytes, &extra_exact) || extra_bytes != 0 || !extra_exact) {
+                    std::fprintf(stderr, "15b: sub-group range [%d..%d] required %zu extra scratch bytes after swept 1024 reserve\n",
+                                 lo, chunk_rows.back(), extra_bytes);
+                    fail("15b: swept 1024 reserve did not cover every row count in [1, 1024]");
+                }
+            }
+
+            // Exercise the real Vulkan VRAM tier on a 1024-token pass with F16 2048x2048 experts where
+            // expert 0 receives 37 rows (non-multiple of 32) and expert 1 receives 128 routed rows.
+            constexpr int big_dim = 2048;
+            const size_t f16_mat_bytes = ggml_row_size(GGML_TYPE_F16, big_dim) * size_t(big_dim);
+            const declared_layout big_layout(big_dim, big_dim, 2, { { GGML_TYPE_F16, GGML_TYPE_F16, GGML_TYPE_F16 } });
+            void * btier = provider->testing->create(UINT64_MAX, &opts, err, sizeof(err));
+            if (!btier) { fail(err); }
+            if (provider->api->declare(btier, &big_layout.c, err, sizeof(err))) {
+                provider->api->destroy(btier);
+                fail(err);
+            }
+            if (provider->api->begin(btier, 1, 0, 0, err, sizeof(err))) {
+                provider->api->destroy(btier);
+                fail(err);
+            }
+            if (provider->elastic->reserve_pass(btier, 1024, err, sizeof(err))) {
+                provider->api->destroy(btier);
+                fail(err);
+            }
+            std::vector<uint8_t> zero_w(f16_mat_bytes, 0);
+            std::vector<float> big_x(size_t(1024) * big_dim, 0.0f);
+            std::vector<float> big_out(size_t(1024) * big_dim, 0.0f);
+            std::vector<int32_t> big_routes(1024, -1);
+            std::vector<float> big_rw(1024, 1.0f);
+            for (int t = 0; t < 37; ++t) { big_routes[size_t(t)] = 0; }
+            for (int t = 64; t < 192; ++t) { big_routes[size_t(t)] = 1; }
+            ssd_vram_request big_reqs[2] = {
+                make_request(0, 0, 1.0f, f16_mat_bytes, f16_mat_bytes, f16_mat_bytes),
+                make_request(0, 1, 1.0f, f16_mat_bytes, f16_mat_bytes, f16_mat_bytes),
+            };
+            int big_slots[2] = { -1, -1 };
+            if (provider->prefill->prepare(btier, big_reqs, 2, big_slots, err, sizeof(err))) {
+                provider->api->destroy(btier);
+                fail(err);
+            }
+            ssd_vram_prefill_transient big_tr[2] = {
+                { 0, SSD_VRAM_PREFILL_TRANSIENT_RAM, { zero_w.data(), zero_w.data(), zero_w.data() }, nullptr, nullptr },
+                { 1, SSD_VRAM_PREFILL_TRANSIENT_RAM, { zero_w.data(), zero_w.data(), zero_w.data() }, nullptr, nullptr },
+            };
+            ssd_vram_prefill_launch big_launch = { act_swiglu, nullptr, 0.0f, 1 };
+            ssd_vram_prefill_stats big_stats = {};
+            if (provider->prefill->launch(btier, big_x.data(), size_t(big_dim) * sizeof(float),
+                    big_routes.data(), big_rw.data(), 1, 1024, big_tr, 2, &big_launch, err, sizeof(err)) ||
+                provider->prefill->finish(btier, big_out.data(), big_dim, &big_stats, err, sizeof(err))) {
+                provider->api->destroy(btier);
+                fail(err);
+            }
+            provider->api->destroy(btier);
+            std::printf("  PASS reserve_pass_intermediate_split_k_and_reserve_bytes_query (need=%zu ssk=%zu)\n",
+                        need_bytes, ssk0);
+        }
     }
 
     std::printf("VULKAN_VRAM_TIER_PASS prefill_rel_l2=%.6f edge_rel_l2=%.6f copy_gbps=%.2f const8_call_us=%.1f const8_expert_us=%.1f\n",
