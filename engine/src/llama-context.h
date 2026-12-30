@@ -605,6 +605,19 @@ private:
     std::unique_ptr<llama_ssd_context> ssd_runtime;
 
     llama_cparams cparams;
+    // Non-owning target context available only while constructing a paired/draft context
+    // so genuine allocation pressure can reclaim target elastic memory without dangling later.
+    llama_context * init_reclaim_ctx = nullptr;
+
+    llama_context * reclaim_partner_ctx() const noexcept {
+        // During device-tap ingestion the draft borrows tensors from the target graph.
+        // Reclaim can drop that graph before set_input() copies the tensors.
+        if (!dflash_device_taps_src.empty()) {
+            return nullptr;
+        }
+        llama_context * other = init_reclaim_ctx ? init_reclaim_ctx : cparams.ctx_other;
+        return (other != nullptr && other != this) ? other : nullptr;
+    }
 
 
     bool dense_gpu_phase_gate_enabled = false;

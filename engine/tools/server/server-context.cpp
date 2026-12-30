@@ -1351,6 +1351,8 @@ private:
         mtmd_free(mctx);
         mctx = nullptr;
 
+        model_dft.reset();
+
         llama_init.reset();
 
         threadpool.reset();
@@ -1529,40 +1531,93 @@ private:
         }
         std::string & mmproj_path = params_base.mmproj.path;
         bool mmproj_failed = false;
-        // Load mmproj after text-model weights and before llama_context creation so context
-        // fitting, elastic GPU weight homing, and expert caches account for its real footprint.
-        auto init_mmproj = [&](llama_model * loaded_model) -> bool {
+        bool draft_failed  = false;
+        auto make_draft_params = [&]() -> common_params {
+            const auto & params_spec = params_base.speculative.draft;
+            auto params_dft = params_base;
+
+            // Draft models run standalone: never inherit the target's SSD runtime, deferred
+            // experts, sharded/MTP target files, KV overrides, LoRA adapters, or speculative config.
+            params_dft.ssd_enabled = false;
+            params_dft.defer_experts = false;
+            params_dft.ssd_options.reset();
+            params_dft.ssd_overrides.clear();
+            params_dft.ssd_settings_file.clear();
+            params_dft.ssd_telemetry_file.clear();
+            params_dft.kv_overrides.clear();
+            params_dft.lora_adapters.clear();
+            params_dft.control_vectors.clear();
+            params_dft.speculative = {};
+
+            params_dft.n_parallel   = 1;
+            params_dft.devices      = params_spec.devices;
+            params_dft.model        = params_spec.mparams;
+            params_dft.n_gpu_layers = params_spec.n_gpu_layers;
+            params_dft.cache_type_k = params_spec.cache_type_k;
+            params_dft.cache_type_v = params_spec.cache_type_v;
+
+            if (params_spec.cpuparams.n_threads > 0) {
+                params_dft.cpuparams.n_threads       = params_spec.cpuparams.n_threads;
+                params_dft.cpuparams_batch.n_threads = params_spec.cpuparams_batch.n_threads;
+            }
+
+            params_dft.tensor_buft_overrides = params_spec.tensor_buft_overrides;
+            return params_dft;
+        };
+
+        // Load mmproj and standalone draft weights after text-model weights and before llama_context
+        // creation so context fitting, elastic GPU weight homing, and expert caches account for their
+        // real resident footprint.
+        auto before_context = [&](llama_model * loaded_model) -> bool {
             mtmd_free(mctx);
             mctx = nullptr;
-            if (mmproj_path.empty()) {
-                return true;
+            model_dft.reset();
+            if (params_base.ssd_options) {
+                llama_ssd_options_set_draft_model(params_base.ssd_options.get(), nullptr);
             }
-            if (!is_resume) {
-                mtmd_helper_log_set(common_log_default_callback, nullptr);
+            if (!mmproj_path.empty()) {
+                if (!is_resume) {
+                    mtmd_helper_log_set(common_log_default_callback, nullptr);
+                }
+
+                mtmd_context_params mparams = mtmd_context_params_default();
+
+                mparams.use_gpu          = params_base.mmproj_use_gpu;
+                mparams.print_timings    = false;
+                mparams.n_threads        = params_base.cpuparams.n_threads;
+                mparams.flash_attn_type  = params_base.flash_attn_type;
+                mparams.warmup           = params_base.warmup;
+                mparams.image_min_tokens = params_base.image_min_tokens;
+                mparams.image_max_tokens = params_base.image_max_tokens;
+                mparams.media_marker     = get_media_marker();
+
+                mctx = mtmd_init_from_file(mmproj_path.c_str(), loaded_model, mparams);
+                if (mctx == nullptr) {
+                    SRV_ERR("failed to load multimodal model, '%s'\n", mmproj_path.c_str());
+                    mmproj_failed = true;
+                    return false;
+                }
+                SRV_INF("loaded multimodal model, '%s'\n", mmproj_path.c_str());
             }
 
-            mtmd_context_params mparams = mtmd_context_params_default();
-
-            mparams.use_gpu          = params_base.mmproj_use_gpu;
-            mparams.print_timings    = false;
-            mparams.n_threads        = params_base.cpuparams.n_threads;
-            mparams.flash_attn_type  = params_base.flash_attn_type;
-            mparams.warmup           = params_base.warmup;
-            mparams.image_min_tokens = params_base.image_min_tokens;
-            mparams.image_max_tokens = params_base.image_max_tokens;
-            mparams.media_marker     = get_media_marker();
-
-            mctx = mtmd_init_from_file(mmproj_path.c_str(), loaded_model, mparams);
-            if (mctx == nullptr) {
-                SRV_ERR("failed to load multimodal model, '%s'\n", mmproj_path.c_str());
-                mmproj_failed = true;
-                return false;
+            if (params_base.speculative.has_dft()) {
+                auto params_dft = make_draft_params();
+                SRV_INF("loading draft model '%s'\n", params_dft.model.path.c_str());
+                auto mparams_dft = common_model_params_to_llama(params_dft);
+                model_dft.reset(llama_model_load_from_file(params_dft.model.path.c_str(), mparams_dft));
+                if (model_dft == nullptr) {
+                    SRV_ERR("failed to load draft model, '%s'\n", params_dft.model.path.c_str());
+                    draft_failed = true;
+                    return false;
+                }
+                if (params_base.ssd_options) {
+                    llama_ssd_options_set_draft_model(params_base.ssd_options.get(), model_dft.get());
+                }
             }
-            SRV_INF("loaded multimodal model, '%s'\n", mmproj_path.c_str());
             return true;
         };
 
-        llama_init = common_init_from_params(params_base, init_mmproj);
+        llama_init = common_init_from_params(params_base, before_context);
         // Do not label loaded weights with a file that changed while they were loading.
         for (size_t i = 0; i < adapter_identities.size(); ++i) {
             if (!adapter_identities[i].empty() &&
@@ -1579,13 +1634,17 @@ private:
             return false;
         }
 
-        if (mmproj_failed) {
+        if (mmproj_failed || draft_failed) {
+            mtmd_free(mctx);
+            mctx = nullptr;
+            model_dft.reset();
             return false;
         }
 
         if (ctx == nullptr) {
             mtmd_free(mctx);
             mctx = nullptr;
+            model_dft.reset();
             SRV_ERR("failed to create_context with model '%s'\n", params_base.model.path.c_str());
             return false;
         }
@@ -1601,47 +1660,12 @@ private:
 
         if (params_base.speculative.has_dft()) {
             // TODO speculative: move to common/speculative.cpp?
+            GGML_ASSERT(model_dft != nullptr);
             const auto & params_spec = params_base.speculative.draft;
+            auto params_dft = make_draft_params();
 
-            SRV_INF("loading draft model '%s'\n", params_spec.mparams.path.c_str());
-
-            auto params_dft = params_base;
-
-            // Draft models are standalone dense models: never inherit the target's SSD runtime,
-            // sharded/MTP target files, KV overrides, LoRA adapters, or recursive speculative config.
-            params_dft.ssd_enabled = false;
-            params_dft.ssd_options.reset();
-            params_dft.ssd_overrides.clear();
-            params_dft.ssd_settings_file.clear();
-            params_dft.ssd_telemetry_file.clear();
-            params_dft.kv_overrides.clear();
-            params_dft.lora_adapters.clear();
-            params_dft.control_vectors.clear();
-            params_dft.speculative = {};
-
-            params_dft.n_parallel   = 1;
-            params_dft.n_ctx        = params_spec.n_ctx == 0 ? llama_n_ctx_seq(ctx) : params_spec.n_ctx;
-            params_dft.n_batch      = llama_n_ctx_seq(ctx);
-            params_dft.devices      = params_spec.devices;
-            params_dft.model        = params_spec.mparams;
-            params_dft.n_gpu_layers = params_spec.n_gpu_layers;
-            params_dft.cache_type_k = params_spec.cache_type_k;
-            params_dft.cache_type_v = params_spec.cache_type_v;
-
-            if (params_spec.cpuparams.n_threads > 0) {
-                params_dft.cpuparams.n_threads       = params_spec.cpuparams.n_threads;
-                params_dft.cpuparams_batch.n_threads = params_spec.cpuparams_batch.n_threads;
-            }
-
-            params_dft.tensor_buft_overrides = params_spec.tensor_buft_overrides;
-
-            auto mparams_dft = common_model_params_to_llama(params_dft);
-
-            model_dft.reset(llama_model_load_from_file(params_dft.model.path.c_str(), mparams_dft));
-            if (model_dft == nullptr) {
-                SRV_ERR("failed to load draft model, '%s'\n", params_dft.model.path.c_str());
-                return false;
-            }
+            params_dft.n_ctx   = params_spec.n_ctx == 0 ? llama_n_ctx_seq(ctx) : params_spec.n_ctx;
+            params_dft.n_batch = llama_n_ctx_seq(ctx);
 
             const common_speculative_type paired_type = common_speculative_paired_type(model_dft.get());
             if (paired_type != COMMON_SPECULATIVE_TYPE_NONE) {

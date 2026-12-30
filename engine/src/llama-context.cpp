@@ -81,6 +81,7 @@ llama_context::llama_context(
     cparams.n_rs_seq = params.n_rs_seq;
     if (cparams.n_rs_seq > 0 && model.arch != LLM_ARCH_QWEN35MOE && model.arch != LLM_ARCH_QWEN4EXP &&
             model.arch != LLM_ARCH_NEMOCHONK &&
+            model.arch != LLM_ARCH_DEEPSEEK4 && model.arch != LLM_ARCH_DEEPSEEK41 &&
             !(model.arch == LLM_ARCH_HY_V4_FLASH && hparams.n_mtp > 0)) {
         LLAMA_LOG_INFO("%s: the recurrent state of %s does not roll back; n_rs_seq %u -> 0\n", __func__,
             llm_arch_name(model.arch), cparams.n_rs_seq);
@@ -118,6 +119,15 @@ llama_context::llama_context(
     const bool needs_target_ctx = paired_draft || is_gemma4_assistant ||
             (is_eagle3 && (model.tok_embd == nullptr || model.output == nullptr));
     cparams.ctx_other = needs_target_ctx ? params.ctx_other : nullptr;
+    struct scoped_init_reclaim_ctx {
+        llama_context *& slot;
+        scoped_init_reclaim_ctx(llama_context *& s, llama_context * ctx) : slot(s) {
+            slot = ctx;
+        }
+        ~scoped_init_reclaim_ctx() {
+            slot = nullptr;
+        }
+    } init_reclaim_guard{ init_reclaim_ctx, params.ctx_other != this ? params.ctx_other : nullptr };
     if (is_gemma4_assistant) {
         if (cparams.ctx_other == nullptr) {
             throw std::runtime_error("Gemma4Assistant requires ctx_other to be set (this warning is normal during memory fitting)");
@@ -642,8 +652,13 @@ llama_context::llama_context(
 
         // graph outputs buffer
         {
-            if (output_reserve(params.n_seq_max, params.n_seq_max) < params.n_seq_max) {
-                throw std::runtime_error("failed to reserve initial output buffer");
+            constexpr size_t k_partner_reclaim_step = 256ULL << 20;
+            while (output_reserve(params.n_seq_max, params.n_seq_max) < params.n_seq_max) {
+                llama_context * partner = reclaim_partner_ctx();
+                if (!partner || !partner->reclaim_device_homes(k_partner_reclaim_step)) {
+                    throw std::runtime_error("failed to reserve initial output buffer");
+                }
+                LLAMA_LOG_WARN("%s: retrying initial output buffer reserve after reclaiming target device memory\n", __func__);
             }
 
             LLAMA_LOG_INFO("%s: %10s  output buffer size = %8.2f MiB\n", __func__,
@@ -780,7 +795,19 @@ llama_context::llama_context(
             params_mem.spill_budget = spill_budget;
         }
 
-        memory.reset(model.create_memory(params_mem, cparams));
+        constexpr size_t k_partner_reclaim_step = 256ULL << 20;
+        for (;;) {
+            try {
+                memory.reset(model.create_memory(params_mem, cparams));
+                break;
+            } catch (const llama_memory_alloc_error &) {
+                llama_context * partner = reclaim_partner_ctx();
+                if (!partner || !partner->reclaim_device_homes(k_partner_reclaim_step)) {
+                    throw;
+                }
+                LLAMA_LOG_WARN("%s: retrying context memory allocation after reclaiming target device memory\n", __func__);
+            }
+        }
         const auto sync_memory_rebind = [this]() {
             if (sched) {
                 ggml_backend_sched_synchronize(sched.get());
@@ -1253,12 +1280,15 @@ llama_context::llama_context(
 
         // The expert caches' storage once the worst-case graph is reserved (the GPU tier's on unified memory, the RAM
         // cache's elsewhere when it can give room back; the sink decides): its page population then leaves every
-        // request's path. Skip when every routed layer is already homed natively on the GPU.
+        // request's path. Skip when every routed layer is already homed natively on the GPU, or during
+        // --ssd-decode-probe (which suppresses dynamic VRAM tiering and avoids pre-faulting a full-host RAM arena).
         const bool all_experts_homed = model.expert_homes() && model.expert_homes()->all_held();
         if (cpu_sink_runtime && cpu_sink_runtime->has_cache() && backend_cpu && !all_experts_homed) {
-            sync_cpu_sink_layer_priority();
-            cpu_sink_runtime->reserve_tier(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu)),
-                int(model.hparams.n_expert_used));
+            if (!(ssd_runtime && ssd_runtime->probe_mode)) {
+                sync_cpu_sink_layer_priority();
+                cpu_sink_runtime->reserve_tier(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu)),
+                    int(model.hparams.n_expert_used));
+            }
             vram_tier_reserved = true;
         }
 
@@ -3198,6 +3228,9 @@ void llama_context::hold_expert_layers(bool reserve_after) {
                     }
                 }
             }
+            for (const auto & [dev, sz] : ssd_runtime->draft_device_bytes) {
+                draft_non_routed[dev] = sat_add(draft_non_routed[dev], sz);
+            }
             bool plain_fits = true;
             for (ggml_backend_dev_t dev : homes->devices()) {
                 const uint64_t unheld_dev = uint64_t(homes->unheld_bytes_before_on(n_target, dev));
@@ -3842,6 +3875,19 @@ void llama_context::sched_reserve() {
                 }
                 gf = graph_reserve(nt, ns, no, mctx.get(), false, nullptr, dflash_ingest);
                 continue;
+            }
+            if (!split_only && last_reserve_failure.kind == reserve_failure_kind::memory) {
+                llama_context * partner = reclaim_partner_ctx();
+                const size_t step = last_reserve_failure.has_shortfall && last_reserve_failure.shortfall_bytes > 0
+                    ? size_t(std::min<uint64_t>(
+                        std::max<uint64_t>(256ULL << 20, last_reserve_failure.shortfall_bytes), SIZE_MAX))
+                    : (256ULL << 20);
+                if (partner && partner->reclaim_device_homes(step)) {
+                    LLAMA_LOG_WARN("%s: retrying compute buffer reserve after reclaiming target device memory\n", __func__);
+                    ggml_backend_sched_reset(sched.get());
+                    gf = graph_reserve(nt, ns, no, mctx.get(), false, nullptr, dflash_ingest);
+                    continue;
+                }
             }
             break;
         }
@@ -5873,8 +5919,12 @@ bool llama_context::prepare_speculative(uint32_t min_outputs) {
         }
     }
     if (want_outputs > cparams.n_seq_max) {
-        if (output_reserve((int32_t) want_outputs, want_outputs) < want_outputs) {
-            return false;
+        constexpr size_t k_partner_reclaim_step = 256ULL << 20;
+        while (output_reserve((int32_t) want_outputs, want_outputs) < want_outputs) {
+            llama_context * partner = reclaim_partner_ctx();
+            if (!partner || !partner->reclaim_device_homes(k_partner_reclaim_step)) {
+                return false;
+            }
         }
     }
     if (!embeddings_layer_inp_lazy && has_any_layer_inp_enabled() && max_tokens > 0) {
@@ -8414,9 +8464,11 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         return std::max<uint32_t>(1024u, 32u * model.n_tensors());
     }
     if (model.arch == LLM_ARCH_DFLASH) {
-        // DFlash2 convolutions/selector and DSpark unrolled Markov steps add shape/loop nodes per block position.
+        // DSV4/V4.1 mHC+MoE stages match upstream graph_nodes_per_tensor() == 32; DFlash2 convolutions/selector
+        // and DSpark unrolled Markov steps add shape/loop nodes per block position.
+        const uint32_t per_tensor = model.hparams.dsv4_hc_mult > 0 ? 32u : 16u;
         const uint32_t scale = std::max<uint32_t>(1u, model.hparams.dflash_block_size / 8u);
-        return std::max<uint32_t>(4096u, 16u * model.n_tensors() * scale);
+        return std::max<uint32_t>(4096u, per_tensor * model.n_tensors() * scale);
     }
     uint32_t res = std::max<uint32_t>(1024u, 8u*model.n_tensors());
     for (const auto & lora : model.loras) {
