@@ -197,7 +197,8 @@ int main() {
             }
         }
 
-        // 4. Alias safety: scratch == ptr must not corrupt output.
+        // 4. Alias safety: scratch == ptr (including lazy scratch whose aligned bounce window
+        //    exceeds scratch.cap) must not free or corrupt the destination.
         {
             const size_t step = std::max<size_t>(align, 4096);
             aligned_buf aliased(step, 8 * step);
@@ -205,6 +206,18 @@ int main() {
             const size_t len = 1379;
             file.read_raw_at(aliased.ptr, file_size - len, len, aliased.ptr, aliased.cap);
             require(std::memcmp(aliased.ptr, expected.data() + file_size - len, len) == 0, "scratch==ptr alias mismatch");
+
+            llama_direct_scratch lazy_aliased;
+            void * p = lazy_aliased.ensure(step, step);
+            require(p != nullptr && lazy_aliased.cap == step, "lazy alias setup failed");
+            std::memset(p, 0xDD, step);
+            // Offset 1 with len == step straddles two aligned blocks (aligned window == 2 * step > cap);
+            // read_raw_at must fall back to a separate bounce buffer without growing/freeing p.
+            file.read_raw_at(p, 1, step, lazy_aliased);
+            require(lazy_aliased.ptr == p && lazy_aliased.cap == step,
+                    "lazy scratch grew and freed aliased destination pointer");
+            require(std::memcmp(p, expected.data() + 1, step) == 0,
+                    "lazy scratch aliased read_raw_at mismatch");
         }
 
         // 5. Sequential seek / tell / read_raw / read_raw_unsafe including aligned EOF tail.
@@ -349,6 +362,102 @@ int main() {
             require(resident == 0, "Linux O_DIRECT concurrent read populated page cache");
         }
 #endif
+
+        // 9. Lazy direct scratch: stays unallocated on aligned direct reads, allocates lazily and
+        //    reuses a bounded (<= 4 MiB) bounce buffer only when a bounce read actually occurs.
+        {
+            const size_t step = std::max<size_t>(align, 4096);
+            const size_t len = 8 * step;
+            aligned_buf dst(step, len);
+            llama_direct_scratch lazy;
+            file.read_raw_at(dst.ptr, step, len, lazy);
+            require(std::memcmp(dst.ptr, expected.data() + step, len) == 0,
+                    "lazy scratch aligned direct read mismatch");
+            require(lazy.ptr == nullptr && lazy.cap == 0,
+                    "lazy scratch must stay unallocated on aligned direct read");
+
+            if (align > 1) {
+                std::vector<uint8_t> small_out(100, 0x5A);
+                file.read_raw_at(small_out.data(), 17, small_out.size(), lazy);
+                require(std::memcmp(small_out.data(), expected.data() + 17, small_out.size()) == 0,
+                        "lazy scratch unaligned small read mismatch");
+                require(lazy.ptr != nullptr && lazy.cap >= align && lazy.cap <= 4 * 1024 * 1024,
+                        "lazy scratch did not allocate bounded bounce buffer on unaligned read");
+                void * const first_ptr = lazy.ptr;
+                const size_t first_cap = lazy.cap;
+
+                std::vector<uint8_t> small_out2(64, 0x3C);
+                file.read_raw_at(small_out2.data(), 33, small_out2.size(), lazy);
+                require(std::memcmp(small_out2.data(), expected.data() + 33, small_out2.size()) == 0,
+                        "lazy scratch second unaligned read mismatch");
+                require(lazy.ptr == first_ptr && lazy.cap == first_cap,
+                        "lazy scratch did not reuse existing bounce allocation");
+
+                // Large (> 4 MiB) unaligned-EOF read must cap default bounce allocation at 4 MiB.
+                std::vector<uint8_t> full_out(file_size, 0x11);
+                file.read_raw_at(full_out.data(), 0, full_out.size(), lazy);
+                require(std::memcmp(full_out.data(), expected.data(), file_size) == 0,
+                        "lazy scratch full-file read mismatch");
+                require(lazy.ptr != nullptr && lazy.cap == llama_direct_scratch::kDefaultMaxBytes,
+                        "lazy scratch exceeded default 4 MiB bounce cap on large read");
+
+                // Worker-sized bound (8 MiB + 2*align) must read a full unaligned 8 MiB chunk
+                // in a single direct OS read syscall and reuse the allocation on the next chunk.
+                constexpr size_t worker_chunk = 8 * 1024 * 1024;
+                const size_t big_size = worker_chunk + std::max<size_t>(align, 4096) * 2;
+                std::vector<uint8_t> big_data(big_size);
+                for (size_t i = 0; i < big_size; ++i) {
+                    big_data[i] = static_cast<uint8_t>((i * 41 + (i >> 10) * 17 + 3) & 0xff);
+                }
+                temp_fixture big_fix(big_data);
+                llama_file big_file(big_fix.path.c_str(), "rb", /*use_direct_io=*/true);
+                const size_t w_align = big_file.read_alignment();
+                if (w_align > 1) {
+                    const size_t w_mask = w_align - 1;
+                    llama_direct_scratch worker_lazy(worker_chunk + 2 * w_align);
+                    std::vector<uint8_t> chunk_out(worker_chunk, 0x22);
+
+                    const uint64_t reads_before = llama_direct_scratch::direct_read_count();
+                    big_file.read_raw_at(chunk_out.data(), 32, worker_chunk, worker_lazy);
+                    const uint64_t reads_after = llama_direct_scratch::direct_read_count();
+                    const size_t expected_cap = (32 + worker_chunk + w_mask) & ~w_mask;
+                    require(std::memcmp(chunk_out.data(), big_data.data() + 32, worker_chunk) == 0,
+                            "worker-sized lazy scratch first 8 MiB unaligned read mismatch");
+                    require(reads_after - reads_before == 1,
+                            "worker-sized lazy scratch split full unaligned 8 MiB chunk into multiple direct reads");
+                    require(worker_lazy.cap == expected_cap,
+                            "worker-sized lazy scratch did not size bounce buffer to full aligned window");
+
+                    const uint64_t allocs_before2 = llama_direct_scratch::allocation_count();
+                    const uint64_t reads_before2  = llama_direct_scratch::direct_read_count();
+                    big_file.read_raw_at(chunk_out.data(), 64, worker_chunk, worker_lazy);
+                    const uint64_t allocs_after2 = llama_direct_scratch::allocation_count();
+                    const uint64_t reads_after2  = llama_direct_scratch::direct_read_count();
+                    require(std::memcmp(chunk_out.data(), big_data.data() + 64, worker_chunk) == 0,
+                            "worker-sized lazy scratch second 8 MiB unaligned read mismatch");
+                    require(allocs_after2 == allocs_before2,
+                            "worker-sized lazy scratch reallocated on second 8 MiB unaligned read");
+                    require(reads_after2 - reads_before2 == 1,
+                            "worker-sized lazy scratch split second unaligned 8 MiB chunk into multiple direct reads");
+                }
+            }
+
+            // Direct unit checks of llama_direct_scratch::ensure/reset (platform-independent).
+            llama_direct_scratch unit;
+            require(unit.ensure(1, 4096) == nullptr && unit.ptr == nullptr,
+                    "alignment <= 1 must not allocate");
+            void * p1 = unit.ensure(4096, 8192);
+            require(p1 != nullptr && (reinterpret_cast<uintptr_t>(p1) & 4095) == 0 && unit.cap == 8192,
+                    "ensure did not allocate aligned buffer");
+            require(unit.ensure(4096, 4096) == p1 && unit.cap == 8192,
+                    "ensure did not reuse sufficient allocation");
+            void * p2 = unit.ensure(4096, 65536);
+            require(p2 != nullptr && (reinterpret_cast<uintptr_t>(p2) & 4095) == 0 && unit.cap == 65536,
+                    "ensure did not grow allocation");
+            unit.reset();
+            require(unit.ptr == nullptr && unit.cap == 0 && unit.align == 0,
+                    "reset did not clear lazy scratch");
+        }
 
         std::printf("PASS llama_file direct concurrent read_raw_at (direct_io=%d align=%zu concurrent=%d)\n",
                     file.has_direct_io() ? 1 : 0, align, file.supports_concurrent_read() ? 1 : 0);

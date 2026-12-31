@@ -9,6 +9,7 @@
 #include <cstring>
 #include <deque>
 #include <exception>
+#include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
@@ -790,10 +791,15 @@ bool llama_direct_upload_to_device(
 
     auto upload_worker = [&]() {
         try {
-            // Demand-paged aligned scratch per worker: untouched (0 physical RSS) when
-            // direct I/O into pinned host_ptrs succeeds, and avoids repeated alloc/free
-            // churn when a driver mapping (e.g., Linux Vulkan VM_PFNMAP) requires bouncing.
-            aligned_scratch scratch(max_alignment, slot_usable_bytes);
+            // Allocate bounce scratch lazily only if a direct aligned read into pinned
+            // host_ptrs must bounce (e.g., unaligned EOF tail or Linux Vulkan VM_PFNMAP).
+            // Bound to a full aligned batch window derived from slot_usable_bytes and
+            // max_alignment so any bounced batch still completes in a single direct read
+            // while avoiding eager per-worker commit on Windows zero-copy uploads.
+            const size_t worker_scratch_cap = slot_usable_bytes <= (std::numeric_limits<size_t>::max() - 2 * max_alignment)
+                ? (slot_usable_bytes + 2 * max_alignment)
+                : slot_usable_bytes;
+            llama_direct_scratch scratch(worker_scratch_cap);
             while (true) {
                 size_t slot_idx = 0;
                 size_t batch_idx = 0;
@@ -823,7 +829,7 @@ bool llama_direct_upload_to_device(
                 const size_t read_len = batch.valid_end - batch.aligned_start;
 
                 file->read_raw_at(reinterpret_cast<void *>(ptr_dest_aligned), batch.aligned_start, read_len,
-                                  scratch.ptr, scratch.cap);
+                                  scratch);
 
                 {
                     std::lock_guard<std::mutex> lock(pipe_mutex);

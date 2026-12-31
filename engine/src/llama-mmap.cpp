@@ -11,7 +11,9 @@
 #include <system_error>
 #include <cerrno>
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
+#include <limits>
 #include <mutex>
 #include <condition_variable>
 #include <deque>
@@ -66,6 +68,11 @@ static std::string llama_format_win_err(DWORD err) {
 #endif
 
 // llama_file
+
+namespace {
+std::atomic<uint64_t> g_direct_scratch_allocations{ 0 };
+std::atomic<uint64_t> g_direct_read_count{ 0 };
+} // namespace
 
 struct llama_file::impl {
     enum class direct_read_status {
@@ -259,6 +266,7 @@ struct llama_file::impl {
             ov.hEvent = ev.h;
             ResetEvent(ev.h);
 
+            g_direct_read_count.fetch_add(1, std::memory_order_relaxed);
             BOOL ok = ReadFile(h_direct, reinterpret_cast<char *>(aligned_ptr) + bytes_read, chunk_size, NULL, &ov);
             DWORD chunk_read = 0;
             if (!ok) {
@@ -313,7 +321,7 @@ struct llama_file::impl {
         return direct_read_status::ok;
     }
 
-    void read_raw_at(void * ptr, size_t offset, size_t len, void * scratch = nullptr, size_t scratch_size = 0) {
+    void read_raw_at(void * ptr, size_t offset, size_t len, void * scratch = nullptr, size_t scratch_size = 0, llama_direct_scratch * lazy_scratch = nullptr) {
         if (len == 0) {
             return;
         }
@@ -343,10 +351,35 @@ struct llama_file::impl {
             void * bounce = nullptr;
             size_t bounce_cap = 0;
 
-            if (scratch != nullptr && scratch != ptr && scratch_size >= 2 * alignment && (reinterpret_cast<uintptr_t>(scratch) & mask) == 0) {
+            auto aliases_range = [](const void * a, size_t a_len, const void * b, size_t b_len) -> bool {
+                if (a == nullptr || b == nullptr || a_len == 0 || b_len == 0) {
+                    return false;
+                }
+                const uintptr_t a0 = reinterpret_cast<uintptr_t>(a);
+                const uintptr_t b0 = reinterpret_cast<uintptr_t>(b);
+                return a0 < b0 + b_len && b0 < a0 + a_len;
+            };
+
+            if (lazy_scratch != nullptr && !aliases_range(ptr, len, lazy_scratch->ptr, lazy_scratch->cap)) {
+                const size_t max_cap = lazy_scratch->max_bytes > 0
+                    ? lazy_scratch->max_bytes
+                    : llama_direct_scratch::kDefaultMaxBytes;
+                const size_t cap_aligned = max_cap >= alignment ? (max_cap & ~mask) : alignment;
+                size_t want_cap = std::min<size_t>(aligned_len, cap_aligned);
+                if (want_cap < 2 * alignment && aligned_len >= 2 * alignment) {
+                    want_cap = 2 * alignment;
+                }
+                void * raw = lazy_scratch->ensure(alignment, want_cap);
+                if (raw != nullptr && !aliases_range(ptr, len, raw, lazy_scratch->cap)) {
+                    bounce = raw;
+                    bounce_cap = lazy_scratch->cap & ~mask;
+                }
+            }
+            if (bounce == nullptr && scratch != nullptr && !aliases_range(ptr, len, scratch, scratch_size) && scratch_size >= 2 * alignment && (reinterpret_cast<uintptr_t>(scratch) & mask) == 0) {
                 bounce = scratch;
                 bounce_cap = scratch_size & ~mask;
-            } else {
+            }
+            if (bounce == nullptr) {
                 bounce_cap = std::min<size_t>(aligned_len, 4 * 1024 * 1024);
                 bounce_cap = std::max<size_t>(alignment, (bounce_cap + mask) & ~mask);
                 if (bounce_cap < 2 * alignment && aligned_len >= 2 * alignment) {
@@ -684,6 +717,7 @@ struct llama_file::impl {
         while (bytes_read < expected_valid) {
             const size_t to_read = std::min<size_t>(aligned_len - bytes_read, 64 * 1024 * 1024);
             const off_t pos = static_cast<off_t>(aligned_offset + bytes_read);
+            g_direct_read_count.fetch_add(1, std::memory_order_relaxed);
             const ssize_t ret = ::pread(fd, reinterpret_cast<char *>(aligned_ptr) + bytes_read, to_read, pos);
             if (ret == -1) {
                 const int err = errno;
@@ -715,7 +749,7 @@ struct llama_file::impl {
         return direct_read_status::ok;
     }
 
-    void read_raw_at(void * ptr, size_t offset, size_t len, void * scratch = nullptr, size_t scratch_size = 0) {
+    void read_raw_at(void * ptr, size_t offset, size_t len, void * scratch = nullptr, size_t scratch_size = 0, llama_direct_scratch * lazy_scratch = nullptr) {
         if (len == 0) {
             return;
         }
@@ -765,10 +799,35 @@ struct llama_file::impl {
             void * bounce = nullptr;
             size_t bounce_cap = 0;
 
-            if (scratch != nullptr && scratch != ptr && scratch_size >= 2 * alignment && (reinterpret_cast<uintptr_t>(scratch) & mask) == 0) {
+            auto aliases_range = [](const void * a, size_t a_len, const void * b, size_t b_len) -> bool {
+                if (a == nullptr || b == nullptr || a_len == 0 || b_len == 0) {
+                    return false;
+                }
+                const uintptr_t a0 = reinterpret_cast<uintptr_t>(a);
+                const uintptr_t b0 = reinterpret_cast<uintptr_t>(b);
+                return a0 < b0 + b_len && b0 < a0 + a_len;
+            };
+
+            if (lazy_scratch != nullptr && !aliases_range(ptr, len, lazy_scratch->ptr, lazy_scratch->cap)) {
+                const size_t max_cap = lazy_scratch->max_bytes > 0
+                    ? lazy_scratch->max_bytes
+                    : llama_direct_scratch::kDefaultMaxBytes;
+                const size_t cap_aligned = max_cap >= alignment ? (max_cap & ~mask) : alignment;
+                size_t want_cap = std::min<size_t>(aligned_len, cap_aligned);
+                if (want_cap < 2 * alignment && aligned_len >= 2 * alignment) {
+                    want_cap = 2 * alignment;
+                }
+                void * raw = lazy_scratch->ensure(alignment, want_cap);
+                if (raw != nullptr && !aliases_range(ptr, len, raw, lazy_scratch->cap)) {
+                    bounce = raw;
+                    bounce_cap = lazy_scratch->cap & ~mask;
+                }
+            }
+            if (bounce == nullptr && scratch != nullptr && !aliases_range(ptr, len, scratch, scratch_size) && scratch_size >= 2 * alignment && (reinterpret_cast<uintptr_t>(scratch) & mask) == 0) {
                 bounce = scratch;
                 bounce_cap = scratch_size & ~mask;
-            } else {
+            }
+            if (bounce == nullptr) {
                 bounce_cap = std::min<size_t>(aligned_len, 4 * 1024 * 1024);
                 bounce_cap = std::max<size_t>(alignment, (bounce_cap + mask) & ~mask);
                 if (bounce_cap < 2 * alignment && aligned_len >= 2 * alignment) {
@@ -927,8 +986,73 @@ int llama_file::file_id() const {
 void llama_file::seek(size_t offset, int whence) const { pimpl->seek(offset, whence); }
 void llama_file::read_raw(void * ptr, size_t len) { pimpl->read_raw(ptr, len); }
 void llama_file::read_raw_unsafe(void * ptr, size_t len) { pimpl->read_raw_unsafe(ptr, len); }
+uint64_t llama_direct_scratch::allocation_count() noexcept {
+    return g_direct_scratch_allocations.load(std::memory_order_relaxed);
+}
+
+uint64_t llama_direct_scratch::direct_read_count() noexcept {
+    return g_direct_read_count.load(std::memory_order_relaxed);
+}
+
+llama_direct_scratch::~llama_direct_scratch() {
+    reset();
+}
+
+void llama_direct_scratch::reset() noexcept {
+    if (ptr) {
+#if defined(_WIN32)
+        _aligned_free(ptr);
+#else
+        free(ptr);
+#endif
+        ptr = nullptr;
+    }
+    cap = 0;
+    align = 0;
+}
+
+void * llama_direct_scratch::ensure(size_t alignment, size_t bytes) {
+    if (alignment <= 1 || bytes == 0) {
+        return nullptr;
+    }
+    if ((alignment & (alignment - 1)) != 0) {
+        throw std::runtime_error("direct I/O scratch alignment must be a power of two");
+    }
+    const size_t eff_align = std::max<size_t>(alignment, sizeof(void *));
+    if (bytes > std::numeric_limits<size_t>::max() - (eff_align - 1)) {
+        throw std::runtime_error("direct I/O scratch size overflow");
+    }
+    const size_t aligned_bytes = (bytes + eff_align - 1) & ~(eff_align - 1);
+    if (ptr != nullptr && cap >= aligned_bytes && align >= eff_align) {
+        return ptr;
+    }
+
+    void * next = nullptr;
+#if defined(_WIN32)
+    next = _aligned_malloc(aligned_bytes, eff_align);
+    if (!next) {
+        throw std::runtime_error("failed to allocate aligned direct I/O bounce buffer");
+    }
+#else
+    const int rc = posix_memalign(&next, eff_align, aligned_bytes);
+    if (rc != 0 || !next) {
+        throw std::runtime_error(format("posix_memalign failed with error %d", rc));
+    }
+#endif
+    g_direct_scratch_allocations.fetch_add(1, std::memory_order_relaxed);
+    reset();
+    ptr = next;
+    cap = aligned_bytes;
+    align = eff_align;
+    return ptr;
+}
+
 void llama_file::read_raw_at(void * ptr, size_t offset, size_t len, void * scratch, size_t scratch_size) {
     pimpl->read_raw_at(ptr, offset, len, scratch, scratch_size);
+}
+
+void llama_file::read_raw_at(void * ptr, size_t offset, size_t len, llama_direct_scratch & scratch) {
+    pimpl->read_raw_at(ptr, offset, len, nullptr, 0, &scratch);
 }
 
 uint32_t llama_file::read_u32() { return pimpl->read_u32(); }
