@@ -868,6 +868,454 @@ static void test_loop_diag_real_update_slots(const fs::path & model) {
             "real loop_diag test: [srv_stream_stall] did not report live decode phase with n_decoded=0 during prefill");
 }
 
+// Intra-batch prompt progress: a long single-batch llama_decode() with return_progress=true must
+// emit throttled, strictly monotonic prompt_progress events (0 < processed < total) before the
+// batch finishes, refreshing the stream so healthy long prefills do not trigger [srv_stream_stall]
+// or client stream_idle_timeout. Covers both multi-ubatch (real fractional ubatch progress) and
+// single-ubatch single-split prefill.
+static void test_intra_batch_prefill_progress(const fs::path & model) {
+    auto run_case = [&](int32_t n_ubatch, bool multi_ubatch_sleep) {
+        const auto log_path = fs::temp_directory_path() / ("inferssd-prefill-progress-" +
+            std::to_string(n_ubatch) + "-" + std::to_string(std::random_device{}()) + ".log");
+        struct restore_log {
+            fs::path path;
+            ~restore_log() {
+                common_log_set_file(common_log_main(), nullptr);
+                std::error_code ec;
+                fs::remove(path, ec);
+            }
+        } log_guard{log_path};
+        common_log_set_file(common_log_main(), log_path.string().c_str());
+
+        struct eval_delay {
+            bool multi_ubatch = false;
+            int  sleeps       = 0;
+        } delay{multi_ubatch_sleep, 0};
+
+        common_params params;
+        params.model.path = model.string();
+        params.devices = { nullptr };
+        params.n_gpu_layers = 0;
+        params.cpuparams.n_threads = params.cpuparams_batch.n_threads = 1;
+        params.n_ctx = 128;
+        params.n_batch = 64;
+        params.n_ubatch = n_ubatch;
+        params.n_parallel = 1;
+        params.fit_params = params.warmup = false;
+        params.hostname = "127.0.0.1";
+        params.port = 0;
+        params.sse_ping_interval = 1; // intra-batch progress interval = 500ms
+        params.cb_eval = [](ggml_tensor * t, bool ask, void * user_data) -> bool {
+            if (!t || !user_data) {
+                return true;
+            }
+            auto * d = static_cast<eval_delay *>(user_data);
+            if (d->multi_ubatch) {
+                const bool hit = std::strcmp(t->name, "attn_norm-0") == 0;
+                if (ask) {
+                    return hit;
+                }
+                if (hit && d->sleeps < 6) {
+                    ++d->sleeps;
+                    std::this_thread::sleep_for(350ms);
+                }
+                return true;
+            }
+            if (ask) {
+                return d->sleeps < 10;
+            }
+            if (d->sleeps < 10) {
+                ++d->sleeps;
+                std::this_thread::sleep_for(150ms);
+            }
+            return true;
+        };
+        params.cb_eval_user_data = &delay;
+
+        server_context context;
+        require(context.load_model(params), "prefill progress test: could not load fixture model");
+        delay.sleeps = 0;
+
+        server_routes routes(params, context);
+        routes.init_routes();
+        routes.update_meta(context);
+        server_http_context http;
+        require(http.init(params), "prefill progress test: could not init HTTP server");
+        http.post("/v1/chat/completions", routes.post_chat_completions);
+        http.is_ready.store(true);
+        require(http.start(), "prefill progress test: could not start HTTP server");
+
+        std::thread worker([&] { context.start_loop(); });
+        {
+            struct cleanup {
+                server_context & context;
+                server_http_context & http;
+                std::thread & worker;
+                ~cleanup() {
+                    http.stop();
+                    http.thread.join();
+                    context.terminate();
+                    worker.join();
+                }
+            } stop{context, http, worker};
+
+            httplib::Client client("127.0.0.1", http.port);
+            client.set_read_timeout(15s);
+            std::string wire;
+            const std::string req_body =
+                R"({"model":"test-model","stream":true,"return_progress":true,"max_tokens":1,"messages":[{"role":"user","content":"0123456789abcdefghijklmnopqrstuvwxyz"}]})";
+            auto http_res = client.Post("/v1/chat/completions", httplib::Headers{}, req_body, "application/json",
+                [&](const char * data, size_t len) {
+                    wire.append(data, len);
+                    return true;
+                });
+            require(http_res && http_res->status == 200, "prefill progress test: HTTP request failed");
+            require(wire.find("[DONE]") != std::string::npos, "prefill progress test: stream did not finish");
+
+            std::vector<int32_t> processed;
+            int32_t expected_total = -1;
+            int32_t expected_cache = -1;
+            size_t pos = 0;
+            while (pos < wire.size()) {
+                size_t nl = wire.find('\n', pos);
+                if (nl == std::string::npos) {
+                    nl = wire.size();
+                }
+                std::string line = wire.substr(pos, nl - pos);
+                pos = nl + 1;
+                if (!line.empty() && line.back() == '\r') {
+                    line.pop_back();
+                }
+                if (line.rfind("data: ", 0) != 0) {
+                    continue;
+                }
+                const std::string payload = line.substr(6);
+                if (payload == "[DONE]") {
+                    continue;
+                }
+                const json obj = json::parse(payload);
+                if (!obj.contains("prompt_progress")) {
+                    continue;
+                }
+                const auto & pp = obj.at("prompt_progress");
+                const int32_t tot  = pp.at("total").get<int32_t>();
+                const int32_t cach = pp.at("cache").get<int32_t>();
+                const int32_t proc = pp.at("processed").get<int32_t>();
+                if (expected_total < 0) {
+                    expected_total = tot;
+                    expected_cache = cach;
+                } else {
+                    require(tot == expected_total && cach == expected_cache,
+                            "prefill progress test: total/cache changed mid-stream");
+                }
+                processed.push_back(proc);
+            }
+
+            require(expected_total > 8, "prefill progress test: prompt too short for single-batch check");
+            const std::string min_events_msg =
+                "prefill progress test (ubatch=" + std::to_string(n_ubatch) +
+                "): expected >= 3 prompt_progress events (start + intra-batch + end), got " +
+                std::to_string(processed.size());
+            require(processed.size() >= 3, min_events_msg.c_str());
+            require(processed.front() == expected_cache,
+                    "prefill progress test: first progress did not match cache count");
+            require(processed.back() == expected_total,
+                    "prefill progress test: final progress did not reach total");
+
+            bool saw_interior = false;
+            for (size_t k = 1; k < processed.size(); ++k) {
+                require(processed[k] > processed[k - 1],
+                        "prefill progress test: processed was not strictly increasing");
+                if (processed[k] > expected_cache && processed[k] < expected_total) {
+                    saw_interior = true;
+                }
+            }
+            require(saw_interior,
+                    "prefill progress test: did not observe interior intra-batch progress (0 < processed < total)");
+            if (multi_ubatch_sleep) {
+                // Multi-ubatch fractional progress should jump beyond +1 (at least one ubatch).
+                bool saw_fractional_jump = false;
+                for (size_t k = 1; k + 1 < processed.size(); ++k) {
+                    if (processed[k] - expected_cache >= n_ubatch) {
+                        saw_fractional_jump = true;
+                        break;
+                    }
+                }
+                require(saw_fractional_jump,
+                        "prefill progress test: multi-ubatch interior progress did not reflect ubatch fraction");
+            }
+        }
+
+        common_log_flush(common_log_main());
+        std::ifstream in(log_path);
+        for (std::string line; std::getline(in, line);) {
+            require(line.find("[srv_stream_stall]") == std::string::npos,
+                    "prefill progress test: actively progressing prefill triggered false [srv_stream_stall]");
+        }
+    };
+
+    run_case(/*n_ubatch=*/8,  /*multi_ubatch_sleep=*/true);
+    run_case(/*n_ubatch=*/64, /*multi_ubatch_sleep=*/false);
+
+    // Case 3 (F1): Refit splits a staged 64-token prompt into two 32-token views. View 1 must
+    // report only its completed prefix (32, not 64), and a slow View 2 must still emit interior
+    // progress strictly between 32 and 64 before emitting the single final total 64.
+    {
+        const auto log_path = fs::temp_directory_path() / ("inferssd-prefill-refit-" +
+            std::to_string(std::random_device{}()) + ".log");
+        struct restore_log {
+            fs::path path;
+            ~restore_log() {
+                common_log_set_file(common_log_main(), nullptr);
+                std::error_code ec;
+                fs::remove(path, ec);
+            }
+        } log_guard{log_path};
+        common_log_set_file(common_log_main(), log_path.string().c_str());
+
+        struct refit_delay {
+            int calls = 0;
+        } delay;
+
+        common_params params;
+        params.model.path = model.string();
+        params.devices = { nullptr };
+        params.n_gpu_layers = 0;
+        params.cpuparams.n_threads = params.cpuparams_batch.n_threads = 1;
+        params.n_ctx = 128;
+        params.n_batch = 64;
+        params.n_ubatch = 16;
+        params.n_parallel = 1;
+        params.fit_params = params.warmup = false;
+        params.sse_ping_interval = 1; // 500ms progress interval
+        params.cb_eval = [](ggml_tensor * t, bool ask, void * user_data) -> bool {
+            if (!t || !user_data) {
+                return true;
+            }
+            const bool hit = std::strcmp(t->name, "attn_norm-0") == 0;
+            if (ask) {
+                return hit;
+            }
+            if (hit) {
+                auto * d = static_cast<refit_delay *>(user_data);
+                // 4 ubatches total across 2 views (16+16, then 16+16): sleep past 500ms in BOTH views.
+                if (d->calls < 4) {
+                    ++d->calls;
+                    std::this_thread::sleep_for(600ms);
+                }
+            }
+            return true;
+        };
+        params.cb_eval_user_data = &delay;
+
+        server_context context;
+        require(context.load_model(params), "prefill refit test: could not load fixture model");
+        delay.calls = 0;
+        context.set_refit_once_for_test(32);
+
+        auto reader = context.get_response_reader();
+        server_task task(SERVER_TASK_TYPE_COMPLETION);
+        task.id = reader.get_new_id();
+        task.tokens = server_tokens(llama_tokens(64, 42), false);
+        task.params.stream = true;
+        task.params.return_progress = true;
+        task.params.n_predict = 1;
+        task.params.sampling.temp = 0;
+        task.params.sampling.ignore_eos = true;
+        reader.post_task(std::move(task));
+
+        std::thread worker([&] { context.start_loop(); });
+        struct stop_worker {
+            server_context & ctx;
+            std::thread & th;
+            ~stop_worker() { ctx.terminate(); th.join(); }
+        } stop{context, worker};
+
+        std::vector<int32_t> processed;
+        while (auto res = reader.next([] { return false; })) {
+            if (auto * part = dynamic_cast<server_task_result_cmpl_partial *>(res.get())) {
+                if (part->is_progress) {
+                    require(part->progress.total == 64 && part->progress.cache == 0,
+                            "prefill refit test: unexpected total/cache");
+                    processed.push_back(int32_t(part->progress.processed));
+                }
+            }
+            if (res->is_stop()) {
+                break;
+            }
+        }
+
+        require(processed.size() >= 4,
+                "prefill refit test: expected start + view1 + view2 interior + single final total");
+        require(processed.front() == 0 && processed.back() == 64,
+                "prefill refit test: progress endpoints must be 0 and 64");
+        int total_count = 0;
+        bool saw_view1_boundary = false;
+        bool saw_view2_interior = false;
+        for (size_t k = 0; k < processed.size(); ++k) {
+            if (k > 0) {
+                require(processed[k] > processed[k - 1],
+                        "prefill refit test: processed must be strictly increasing");
+            }
+            if (processed[k] == 32) {
+                saw_view1_boundary = true;
+            }
+            if (processed[k] > 32 && processed[k] < 64) {
+                saw_view2_interior = true;
+            }
+            if (processed[k] == 64) {
+                ++total_count;
+            }
+        }
+        require(total_count == 1, "prefill refit test: final total 64 must appear exactly once");
+        require(saw_view1_boundary, "prefill refit test: view 1 boundary did not report 32");
+        require(saw_view2_interior, "prefill refit test: slow second view after refit emitted no interior progress");
+    }
+
+    // Case 4 (F2): Two uncached prompts A and B batched together on unified KV (n_ubatch=16).
+    // While only A's ubatches are running, A emits interior progress while B must stay at cache (0)
+    // until B's own rows begin executing.
+    {
+        struct two_slot_probe {
+            llama_context *       lctx = nullptr;
+            std::atomic<int64_t>  t_b_active_ms { 0 };
+            std::atomic<int>      a_sleeps      { 0 };
+        } probe;
+
+        common_params params;
+        params.model.path = model.string();
+        params.devices = { nullptr };
+        params.n_gpu_layers = 0;
+        params.cpuparams.n_threads = params.cpuparams_batch.n_threads = 1;
+        params.n_ctx = 256;
+        params.n_batch = 128;
+        params.n_ubatch = 16;
+        params.n_parallel = 2;
+        params.kv_unified = true;
+        params.fit_params = params.warmup = false;
+        params.sse_ping_interval = 1; // 500ms progress interval
+        params.cb_eval = [](ggml_tensor * t, bool ask, void * user_data) -> bool {
+            if (!t || !user_data) {
+                return true;
+            }
+            const bool hit = std::strcmp(t->name, "attn_norm-0") == 0;
+            if (ask) {
+                return hit;
+            }
+            if (hit) {
+                auto * p = static_cast<two_slot_probe *>(user_data);
+                const auto dp_b = llama_ssd_decode_progress_get_seq(p->lctx, 1);
+                if (dp_b.ubatch_tokens > 0 || dp_b.tokens_done > 0) {
+                    int64_t zero = 0;
+                    p->t_b_active_ms.compare_exchange_strong(zero, ggml_time_ms(), std::memory_order_release);
+                } else if (p->a_sleeps.fetch_add(1, std::memory_order_relaxed) < 2) {
+                    // Sleep while ONLY slot 0 (A) is running and slot 1 (B) has 0 active/completed tokens.
+                    std::this_thread::sleep_for(600ms);
+                }
+            }
+            return true;
+        };
+        params.cb_eval_user_data = &probe;
+
+        server_context context;
+        require(context.load_model(params), "two-slot prefill test: could not load fixture model");
+        probe.lctx = context.get_llama_context();
+        probe.t_b_active_ms.store(0, std::memory_order_relaxed);
+        probe.a_sleeps.store(0, std::memory_order_relaxed);
+
+        auto make_prompt_task = [](int id, int id_slot, llama_token tok) {
+            server_task t(SERVER_TASK_TYPE_COMPLETION);
+            t.id = id;
+            t.id_slot = id_slot;
+            t.tokens = server_tokens(llama_tokens(32, tok), false);
+            t.params.stream = true;
+            t.params.return_progress = true;
+            t.params.n_predict = 1;
+            t.params.sampling.temp = 0;
+            t.params.sampling.ignore_eos = true;
+            return t;
+        };
+
+        auto reader_a = context.get_response_reader();
+        auto reader_b = context.get_response_reader();
+        // Queue both tasks pinned to slots 0 (A) and 1 (B) before starting the loop so update_slots()
+        // batches A's rows [0..31] ahead of B's rows [32..63] in a single unified-KV decode.
+        reader_a.post_task(make_prompt_task(reader_a.get_new_id(), 0, 42));
+        reader_b.post_task(make_prompt_task(reader_b.get_new_id(), 1, 43));
+
+        std::vector<std::pair<int64_t, int32_t>> events_a;
+        std::vector<std::pair<int64_t, int32_t>> events_b;
+        auto drain = [](server_response_reader & rd, std::vector<std::pair<int64_t, int32_t>> & out) {
+            while (auto res = rd.next([] { return false; })) {
+                if (auto * part = dynamic_cast<server_task_result_cmpl_partial *>(res.get())) {
+                    if (part->is_progress) {
+                        out.emplace_back(ggml_time_ms(), int32_t(part->progress.processed));
+                    }
+                }
+                if (res->is_stop()) {
+                    break;
+                }
+            }
+        };
+
+        std::thread ta([&] { drain(reader_a, events_a); });
+        std::thread tb([&] { drain(reader_b, events_b); });
+        std::thread worker([&] { context.start_loop(); });
+        ta.join();
+        tb.join();
+        context.terminate();
+        worker.join();
+
+        const int64_t t_b_active = probe.t_b_active_ms.load(std::memory_order_acquire);
+        require(t_b_active > 0, "two-slot prefill test: slot B never became active");
+        require(!events_a.empty() && events_a.front().second == 0 && events_a.back().second == 32,
+                "two-slot prefill test: slot A progress endpoints mismatch");
+        require(!events_b.empty() && events_b.front().second == 0 && events_b.back().second == 32,
+                "two-slot prefill test: slot B progress endpoints mismatch");
+
+        bool a_advanced_before_b = false;
+        for (const auto & [ts, proc] : events_a) {
+            if (proc > 0 && proc < 32 && ts <= t_b_active) {
+                a_advanced_before_b = true;
+            }
+        }
+        require(a_advanced_before_b,
+                "two-slot prefill test: slot A did not emit interior progress while running before slot B");
+
+        for (const auto & [ts, proc] : events_b) {
+            require(proc == 0 || ts >= t_b_active,
+                    "two-slot prefill test: slot B reported progress before its own rows started running");
+        }
+
+        // With the server loop stopped, exercise the same unified context with a sparse sequence ID.
+        // The second ubatch must see the first 16 rows complete and the last row active.
+        struct sparse_probe {
+            llama_context * ctx;
+            llama_seq_id id;
+            bool seen = false;
+        } sparse{probe.lctx, llama_seq_id(llama_n_seq_max(probe.lctx))};
+        llama_set_abort_callback(sparse.ctx, [](void * data) {
+            auto & p = *static_cast<sparse_probe *>(data);
+            const auto dp = llama_ssd_decode_progress_get_seq(p.ctx, p.id);
+            if (dp.tokens_total == 17 && dp.tokens_done == 16 && dp.ubatch_tokens == 1) {
+                p.seen = true;
+            }
+            return false;
+        }, &sparse);
+        llama_batch batch = llama_batch_init(17, 0, 1);
+        for (int i = 0; i < 17; ++i) {
+            common_batch_add(batch, 42, i, {sparse.id}, i == 16);
+        }
+        const int rc = llama_decode(sparse.ctx, batch);
+        llama_batch_free(batch);
+        llama_set_abort_callback(sparse.ctx, nullptr, nullptr);
+        require(rc == 0 && sparse.seen, "unified KV progress missed a sparse sequence ID");
+        const auto idle = llama_ssd_decode_progress_get_seq(sparse.ctx, sparse.id);
+        require(!idle.tokens_total && !idle.tokens_done && !idle.ubatch_tokens,
+                "sparse sequence progress survived decode");
+    }
+}
+
 int main() {
     const auto model = fs::temp_directory_path() / ("inferssd-anthropic-stream-" +
         std::to_string(std::random_device{}()) + ".gguf");
@@ -883,6 +1331,7 @@ int main() {
         test_wire(model);
         test_empty_chunk_ping_and_stall_logging(model);
         test_loop_diag_real_update_slots(model);
+        test_intra_batch_prefill_progress(model);
         test_stream_abort_logging();
         return 0;
     } catch (const std::exception & error) {
