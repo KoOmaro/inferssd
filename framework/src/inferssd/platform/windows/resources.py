@@ -12,7 +12,9 @@ against the policy, as on Darwin.
 
 from __future__ import annotations
 
+import ipaddress
 import os
+from collections.abc import Sequence
 from typing import Any, Optional
 
 from inferssd.configuration.settings import host_platform
@@ -91,7 +93,61 @@ class Resources:
                 raise RuntimeError("sampled swap growth exceeded policy")
         return row
 
-    def confirm_listener(self, pid: int, host: str, port: int) -> None:
+    def owned_pids(self) -> Optional[list[int]]:
+        """PIDs currently in this worker's owned Job Object (called inside the worker)."""
+        try:
+            return sorted(win32.job_processes(None))
+        except OSError:
+            return None
+
+    def confirm_listener(
+        self,
+        pid: int,
+        host: str,
+        port: int,
+        owned_pids: Optional[Sequence[int]] = None,
+    ) -> None:
         """PID listens on IPv4 HOST at PORT; 0.0.0.0 is every interface."""
-        if (host, port, pid) not in win32.tcp_listeners():
-            raise RuntimeError("health listener is not owned by the exact server PID")
+        listeners = win32.tcp_listeners()
+        if (host, port, pid) not in listeners:
+            raise RuntimeError(_listener_mismatch_message(pid, host, port, listeners, owned_pids))
+
+
+def _redact_listener_addr(addr: str) -> str:
+    try:
+        parsed = ipaddress.ip_address(addr)
+    except ValueError:
+        return "<non-loopback-ipv6>" if ":" in addr else "<non-loopback-ipv4>"
+    if parsed.is_loopback or parsed.is_unspecified:
+        return addr
+    return "<non-loopback-ipv6>" if parsed.version == 6 else "<non-loopback-ipv4>"
+
+
+def _listener_mismatch_message(
+    pid: int,
+    host: str,
+    port: int,
+    listeners: list[tuple[str, int, int]],
+    owned_pids: Optional[Sequence[int]] = None,
+) -> str:
+    ipv4_on_port = [
+        (_redact_listener_addr(addr), owner)
+        for addr, listener_port, owner in listeners
+        if listener_port == port
+    ]
+    try:
+        ipv6_on_port = [
+            (_redact_listener_addr(addr), owner)
+            for addr, listener_port, owner in win32.tcp6_listeners()
+            if listener_port == port
+        ]
+    except OSError:
+        ipv6_on_port = []
+    job_part = f" owned_job_pids={sorted(owned_pids)}" if owned_pids is not None else ""
+    return (
+        "health listener is not owned by the exact server PID"
+        f" (expected={_redact_listener_addr(host)}:{port} pid={pid}"
+        f" ipv4_on_port={ipv4_on_port}"
+        f" ipv6_on_port={ipv6_on_port}"
+        f"{job_part})"
+    )
