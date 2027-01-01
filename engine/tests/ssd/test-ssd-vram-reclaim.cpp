@@ -744,6 +744,91 @@ int main() {
             t.fail_free_at = 0;
             t.reclaimer_armed = false;
         }
+
+        // (d) elastic_reserve_pass resource OOM preserves the tier and resets group_rows so a smaller retry runs.
+        {
+            tier t(tier::automatic_budget, inputs.tier_policy());
+            const auto k = key(7, 0);
+            int slot = -1;
+            t.begin(68, 1, true); lifecycle_prepare(t, &k, 1, &slot); t.finish(out.data(), 256);
+            require(t.blocks.size() == 5 && t.table != nullptr && t.elastic_active,
+                    "reserve_pass OOM fixture did not allocate elastic tier");
+            struct stub_group {
+                int calls = 0;
+                int last_rows = 0;
+                int max_rows = 64;
+                size_t fixed = 0;
+                size_t pass = 0;
+                ssd_reserve_failure last_fail = {};
+            } stub;
+            vram_group_compute_api api = {};
+            api.geometry = [](void * p, vram_group_geometry * g) {
+                *g = {};
+                g->fixed_bytes = static_cast<stub_group *>(p)->fixed;
+            };
+            api.device_bytes = [](void * p) {
+                auto * s = static_cast<stub_group *>(p);
+                return s->fixed + s->pass;
+            };
+            api.host_bytes = [](void * p) { return static_cast<stub_group *>(p)->pass; };
+            api.release = [](void * p, char *, size_t) {
+                auto * s = static_cast<stub_group *>(p);
+                s->fixed = s->pass = 0;
+                return 0;
+            };
+            api.last_reserve_failure = [](void * p, ssd_reserve_failure * out_fail) {
+                *out_fail = static_cast<const stub_group *>(p)->last_fail;
+            };
+            api.reserve = [](void * p, int rows, int, char * err, size_t err_n) {
+                auto * s = static_cast<stub_group *>(p);
+                ++s->calls;
+                s->last_rows = rows;
+                s->fixed = 4096;
+                s->pass = 0;
+                if (rows > s->max_rows) {
+                    s->last_fail = { SSD_RESERVE_FAIL_RESOURCE, false, 0, false };
+                    if (err && err_n) { std::snprintf(err, err_n, "grouped pass prefault drain: out of memory"); }
+                    return 1;
+                }
+                s->pass = size_t(rows) * sizeof(float);
+                s->last_fail = {};
+                return 0;
+            };
+            struct lent_group {
+                tier & t; const vram_group_compute_api * api; void * group; int rows; size_t fixed;
+                ~lent_group() {
+                    t.group_api = api; t.group = group; t.group_rows = rows; t.group_fixed_bytes = fixed;
+                }
+            } own{ t, std::exchange(t.group_api, &api), std::exchange(t.group, &stub),
+                   std::exchange(t.group_rows, 0), std::exchange(t.group_fixed_bytes, size_t(0)) };
+            char err[256] = {};
+            const size_t before = t.engine_held;
+            require(elastic_reserve_pass(&t, 32, err, sizeof(err)) == 0 && t.group_rows == 32 && stub.calls == 1,
+                    "initial elastic_reserve_pass did not succeed");
+            const size_t blocks_before = t.blocks.size();
+            const size_t slots_before = t.slot_locations.size();
+            // Growing past capacity fails with SSD_RESERVE_FAIL_RESOURCE: tier stays intact and group_rows resets.
+            require(elastic_reserve_pass(&t, 256, err, sizeof(err)) == 1,
+                    "oversized elastic_reserve_pass did not report failure");
+            ssd_reserve_failure fail_info = {};
+            elastic_last_pass_failure(&t, &fail_info);
+            require(fail_info.cause == SSD_RESERVE_FAIL_RESOURCE && !fail_info.host_pool,
+                    "oversized elastic_reserve_pass did not preserve resource failure classification");
+            require(t.table != nullptr && t.elastic_active && t.blocks.size() == blocks_before &&
+                    t.slot_locations.size() == slots_before && t.group_rows == 0 && t.engine_held == before + stub.fixed,
+                    "resource-OOM elastic_reserve_pass destroyed the tier or left stale pass storage");
+            // The runtime rolls back all executors before refitting, including the one whose reserve failed.
+            require(elastic_reserve_pass(&t, 0, err, sizeof(err)) == 0 && !stub.fixed && t.engine_held == before &&
+                    t.table && t.blocks.size() == blocks_before, "rollback kept fixed scratch or released the tier");
+            // Retrying at a smaller ubatch actually re-invokes reserve() and succeeds on the intact tier.
+            require(elastic_reserve_pass(&t, 16, err, sizeof(err)) == 0 && stub.calls == 3 &&
+                    stub.last_rows == 16 && t.group_rows == 16,
+                    "smaller retry after resource-OOM elastic_reserve_pass did not re-reserve");
+            t.ungated_prefill = true;
+            require(elastic_reserve_pass(&t, 256, err, sizeof(err)) == 0 && t.engine_held == before &&
+                    t.last_pass_fail.cause == SSD_RESERVE_FAIL_NONE, "optional CPU fallback reported a failed pass");
+            t.ungated_prefill = false;
+        }
     }
     std::printf("REAL_CUDA_VRAM_RECLAIM_PASS assertions=%d unified=%d\n", assertions, int(unified));
     return 0;
